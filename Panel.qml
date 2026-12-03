@@ -1,10 +1,9 @@
 // The queue popout. Presentation only: every value comes from the service that
 // BarWidget.qml owns and injects.
 import QtQuick
-import QtQuick.Controls
 import QtQuick.Layouts
-import Quickshell
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 Panel {
@@ -19,13 +18,13 @@ Panel {
   property var hostWidget: null
   property var svc: null
 
-  readonly property color foreground: bar ? bar.foreground : Color.foreground
-  readonly property color urgent: bar ? bar.urgent : Color.urgent
-  // `bar` carries foreground/urgent/fontFamily but NOT background or accent —
-  // reading those off it yields undefined, which QML paints black and reports
+  readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
+  readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
+  // `bar` carries foreground/urgent/fontFamily but NOT accent —
+  // reading that off it yields undefined, which QML paints black and reports
   // only as a runtime warning.
-  readonly property color background: Color.bar.background
-  readonly property color accent: Color.accent
+  readonly property color background: Commons.Color.bar.background
+  readonly property color accent: Commons.Color.accent
   readonly property color dim: Qt.darker(foreground, 1.55)
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
 
@@ -194,7 +193,7 @@ Panel {
 
               Rectangle {
                 Layout.fillWidth: true
-                height: Style.space(4)
+                Layout.preferredHeight: Style.space(4)
                 radius: height / 2
                 color: Qt.darker(root.foreground, 3.0)
                 Rectangle {
@@ -203,7 +202,7 @@ Panel {
                   width: parent.width * (modelData.percent / 100)
                   color: modelData.paused ? root.dim
                          : (modelData.active ? root.accent : Qt.darker(root.accent, 1.7))
-                  Behavior on width { NumberAnimation { duration: 400; easing.type: Easing.OutCubic } }
+                  Behavior on width { NumberAnimation { duration: Style.duration(400); easing.type: Easing.OutCubic } }
                 }
               }
 

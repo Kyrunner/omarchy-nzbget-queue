@@ -1,7 +1,6 @@
 // Owns the poll, the parsed state, and the pause/resume/limit commands.
 // Knows nothing about how any of it is drawn.
 import QtQuick
-import Quickshell
 import Quickshell.Io
 
 Item {
@@ -59,7 +58,7 @@ Item {
         var raw = this.text ? this.text.trim() : ""
         if (raw === "") { svc.stale = svc.count > 0; svc.ok = false; svc.error = "no output"; readiness.failed(); return }
         try {
-          var d = JSON.parse(raw)
+          let d = JSON.parse(raw)
           svc.ok = !!d.ok
           svc.error = d.error ? String(d.error) : ""
           if (d.has_public !== undefined) svc.hasPublic = !!d.has_public
@@ -95,7 +94,7 @@ Item {
       onStreamFinished: {
         var raw = this.text ? this.text.trim() : ""
         var good = false, msg = "failed"
-        try { var d = JSON.parse(raw); good = !!d.ok; msg = d.error || "failed" } catch (e) {}
+        try { let d = JSON.parse(raw); good = !!d.ok; msg = d.error || "failed" } catch (e) {}
         svc.actionError = good ? "" : String(msg)
         svc.busyAction = ""
         svc.refresh()   // NZBGet is the authority on what actually changed

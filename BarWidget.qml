@@ -5,9 +5,8 @@
 // omarchy.media's bar widget does the same thing for the same reason: it needs a
 // glyph and a track name side by side.
 import QtQuick
-import Quickshell
-import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 BarWidget {
@@ -43,8 +42,8 @@ BarWidget {
     return nzb.barText
   }
 
-  readonly property color fg: root.bar ? root.bar.barForeground : Color.foreground
-  readonly property color urgent: root.bar ? root.bar.urgent : Color.urgent
+  readonly property color fg: root.bar ? root.bar.barForeground : Commons.Color.foreground
+  readonly property color urgent: root.bar ? root.bar.urgent : Commons.Color.urgent
 
   NzbgetService {
     id: nzb
@@ -79,11 +78,11 @@ BarWidget {
 
   // Idle collapses to nothing — the honest way to say "no downloads" in a bar
   // already carrying a dozen widgets, and so does the undecided window before
-  // the first poll lands. A FAULT keeps its width, so broken and idle never
-  // look the same.
+  // the first poll lands. A FAULT keeps its slot, so broken and idle never
+  // look the same. On a vertical bar the icon stays centered inside barSize.
   visible: !root.hidden
-  implicitWidth: root.hidden ? 0 : row.implicitWidth + Style.space(14)
-  implicitHeight: root.barSize
+  implicitWidth: root.vertical ? root.barSize : (root.hidden ? 0 : row.implicitWidth + Style.space(14))
+  implicitHeight: root.vertical ? (root.hidden ? 0 : Style.bar.iconSlot) : root.barSize
 
   onBarChanged: injectPanel()
   onSettingsChanged: injectPanel()
@@ -102,7 +101,7 @@ BarWidget {
   Row {
     id: row
     anchors.centerIn: parent
-    spacing: root.label === "" ? 0 : Style.space(6)
+    spacing: (!root.vertical && root.label !== "") ? Style.space(6) : 0
 
     Image {
       id: mark
@@ -124,7 +123,7 @@ BarWidget {
       id: labelText
       textFormat: Text.PlainText
       anchors.verticalCenter: parent.verticalCenter
-      visible: root.label !== ""
+      visible: !root.vertical && root.label !== ""
       text: root.label
       color: nzb.faulted ? root.urgent : (nzb.paused ? Qt.darker(root.fg, 1.5) : root.fg)
       font.family: root.bar ? root.bar.fontFamily : Style.font.family
@@ -132,7 +131,7 @@ BarWidget {
       renderType: Text.NativeRendering
       Behavior on color {
         enabled: !root.bar || root.bar.foregroundAnimationEnabled
-        ColorAnimation { duration: 160 }
+        ColorAnimation { duration: Style.duration(160) }
       }
     }
   }
