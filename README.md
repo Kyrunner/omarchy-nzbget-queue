@@ -31,7 +31,7 @@ Create `~/.config/omarchy-nzbget/config.json`:
 | Key | Meaning |
 |-----|---------|
 | `url` | LAN address. Always tried first. |
-| `public_url` | Optional. Used only when the LAN address is unreachable, so the widget keeps working away from home. Must be `https://`: the credentials are never sent to a public address over plain HTTP, never follow a redirect, and replies over 4 MiB are refused. Leave `""` if NZBGet has no public address. |
+| `public_url` | Optional. Used only when the LAN address is unreachable, so the widget keeps working away from home. `public_url` must be `https://`, and plain `http://` in `url` is allowed only when the actual connected address is private or loopback (enforced on the socket before any credentials are sent); redirects are refused and replies over 4 MiB are dropped. Leave `""` if NZBGet has no public address. |
 | `user` / `password` | NZBGet's ControlUsername / ControlPassword, sent as HTTP Basic auth. |
 
 ### Away from home

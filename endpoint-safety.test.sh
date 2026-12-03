@@ -166,6 +166,61 @@ fi
 rm -f "$ENDPOINT"
 run "an oversized response is refused" '"error": "response too large"' "{\"url\":\"$UB\",$CREDS}"
 
+echo "LAN address private-boundary safety:"
+rm -f "$ENDPOINT"
+run "a public literal IP in url over http:// is refused" '"error": "url must be https unless it is a private or loopback address"' "{\"url\":\"http://203.0.113.10:6789\",$CREDS}"
+run "a control refuses a public literal IP over http://" '"error": "url must be https unless it is a private or loopback address"' "{\"url\":\"http://8.8.8.8:6789\",$CREDS}" pause
+run "a non-http scheme in url is refused" '"error": "url must be https unless it is a private or loopback address"' "{\"url\":\"file:///etc/passwd\",$CREDS}"
+run "an https:// url is accepted" '"ok": true' "{\"url\":\"$UT\",$CREDS}"
+
+if python3 - "$PLUGIN" "$PORT" "$STUB_LOG" <<'PY'
+import os, socket, sys
+sys.path.insert(0, sys.argv[1])
+port = int(sys.argv[2])
+seen_log = sys.argv[3]
+import nzbget
+
+orig = socket.getaddrinfo
+cfg = {"user": "u", "password": "p"}
+
+def expect_refused(fake_infos, label):
+    if os.path.exists(seen_log):
+        os.unlink(seen_log)
+    socket.getaddrinfo = lambda h, p, *a, **kw: fake_infos
+    try:
+        try:
+            nzbget._post("lan", "http://box.local:%d" % port, cfg, "status", None, 2.0)
+            raise AssertionError("%s: expected EndpointRefused" % label)
+        except nzbget.EndpointRefused:
+            pass
+        assert not os.path.exists(seen_log), "%s: credentials were sent!" % label
+    finally:
+        socket.getaddrinfo = orig
+
+expect_refused([(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.5", port))], "public DNS")
+expect_refused([
+    (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port)),
+    (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.5", port)),
+], "mixed private+public DNS")
+expect_refused([(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::ffff:8.8.8.8", port, 0, 0))], "ipv4-mapped public")
+expect_refused([(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("0.0.0.0", port))], "unspecified 0.0.0.0")
+
+if os.path.exists(seen_log):
+    os.unlink(seen_log)
+socket.getaddrinfo = lambda h, p, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
+try:
+    res = nzbget._post("lan", "http://box.local:%d" % port, cfg, "status", None, 2.0)
+    assert isinstance(res, dict)
+    assert open(seen_log).read() == "Basic dTpw"
+finally:
+    socket.getaddrinfo = orig
+PY
+then
+  pass=$((pass + 1)); echo "  ok    connection-level DNS private-address boundary enforced"
+else
+  fail=$((fail + 1)); echo "  FAIL  connection-level DNS private-address boundary check failed"
+fi
+
 echo
 if [ "$fail" -eq 0 ]; then
   echo "endpoint safety: all $pass assertions passed"
