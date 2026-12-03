@@ -19,7 +19,7 @@ Create `~/.config/omarchy-nzbget/config.json`:
 
 ```json
 {
-  "url": "http://192.168.1.10:6789",
+  "url": "https://nzbget.home.arpa:6791",
   "public_url": "",
   "user": "nzbget-control-username",
   "password": "nzbget-control-password"
@@ -30,8 +30,8 @@ Create `~/.config/omarchy-nzbget/config.json`:
 
 | Key | Meaning |
 |-----|---------|
-| `url` | LAN address. Always tried first. |
-| `public_url` | Optional. Used only when the LAN address is unreachable, so the widget keeps working away from home. `public_url` must be `https://`, and plain `http://` in `url` is allowed only when the actual connected address is private or loopback (enforced on the socket before any credentials are sent); redirects are refused and replies over 4 MiB are dropped. Leave `""` if NZBGet has no public address. |
+| `url` | LAN (or local) address. Always tried first. Must be `https://` unless the actual connected address is loopback (`127.0.0.0/8` or `::1`, enforced on the socket before any credentials are sent), so unattended polling and automatic LAN re-probes never send credentials over plain HTTP to another device on an overlapping private network. |
+| `public_url` | Optional. Used only when `url` is unreachable, so the widget keeps working away from home. Must always be `https://`. On both endpoints, TLS certificates are verified, redirects are refused, and replies over 4 MiB are dropped. Leave `""` if NZBGet has no public address. |
 | `user` / `password` | NZBGet's ControlUsername / ControlPassword, sent as HTTP Basic auth. |
 
 ### Away from home
@@ -45,7 +45,12 @@ The choice is remembered in `~/.local/state/omarchy-nzbget/endpoint.json`,
 because `backend.sh` runs as a fresh process on every poll and would otherwise
 pay a LAN timeout on every one while you are away. After a fallback it stays on
 the public endpoint for 10 minutes, then re-probes the LAN — so coming home
-restores the fast path on its own. The popup shows `remote` while on that path.
+restores the fast path on its own. Because non-loopback `url` endpoints require
+`https://` with TLS certificate verification, a re-probe on a foreign network
+with overlapping private addresses fails TLS verification before any credentials
+are sent and falls back to `public_url`. For a local NZBGet instance or SSH
+tunnel, loopback `http://127.0.0.1:6789` is also accepted. The popup shows
+`remote` while on the public path.
 
 Bad credentials are never failed over to the public endpoint. Retrying a wrong
 password against your own public edge is a good way to get banned by it.
@@ -149,9 +154,12 @@ Delete `~/.local/state/omarchy-nzbget/endpoint.json` to force a LAN re-probe.
 including the `has_public` flag the bar uses to tell "away from home" from
 "broken".
 
-`bash endpoint-safety.test.sh` proves where the credentials may go: never to a
-plain-HTTP public address, never along a redirect, and never into a reply larger
-than 4 MiB. It runs the public path over real TLS against local stub servers.
+`bash endpoint-safety.test.sh` proves where the credentials may go: never over
+plain HTTP to any non-loopback address (including RFC 1918 private LAN IPs),
+never to a plain-HTTP public address, never to a foreign LAN endpoint with an
+untrusted TLS certificate during automatic re-probes, never along a redirect,
+and never into a reply larger than 4 MiB. It runs over real TLS against local
+stub servers.
 
 `bash state-write-safety.test.sh` proves what the state writes refuse to do: a
 symlink planted at the temp name is never followed, a symlinked state file is
@@ -164,8 +172,8 @@ always drawn as text and never interpreted as markup.
 
 Failures are distinct on purpose — `not configured`, `bad config`,
 `auth failed`, `unreachable`, `http <code>`, `public_url must be https`,
-`response too large` — because a dead downloader and an idle one must never
-look the same.
+`url must be https unless it is loopback`, `response too large` — because a
+dead downloader and an idle one must never look the same.
 
 ## Design
 

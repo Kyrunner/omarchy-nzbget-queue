@@ -14,7 +14,7 @@
 #   {"ok":false,"error":"not configured","items":[],"count":0}   and a non-zero exit
 #
 # Config: ~/.config/omarchy-nzbget/config.json
-#   {"url":"http://host:6789","user":"...","password":"..."}
+#   {"url":"https://nzbget.home.arpa:6791","user":"...","password":"..."}
 set -uo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

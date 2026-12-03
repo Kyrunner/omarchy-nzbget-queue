@@ -50,50 +50,44 @@ class EndpointRefused(Exception):
     one we will parse. The message is what the widget shows."""
 
 
-# Loopback, RFC 1918, link-local, carrier-grade NAT (overlay VPNs) and IPv6 ULA.
-# Spelled out rather than ipaddress.is_private, which also covers reserved,
-# unspecified and documentation ranges.
-_PRIVATE_NETS = (
+# Plain HTTP is permitted only for loopback (127.0.0.0/8, ::1). Private LAN
+# ranges (RFC 1918, ULA, link-local, CGNAT) overlap across networks, so
+# unattended polling or automatic LAN re-probes over plain HTTP could send
+# reusable Basic-auth credentials to a different device on a foreign network.
+_LOOPBACK_NETS = (
     ipaddress.ip_network("127.0.0.0/8"),
-    ipaddress.ip_network("10.0.0.0/8"),
-    ipaddress.ip_network("172.16.0.0/12"),
-    ipaddress.ip_network("192.168.0.0/16"),
-    ipaddress.ip_network("169.254.0.0/16"),
-    ipaddress.ip_network("100.64.0.0/10"),
     ipaddress.ip_network("::1/128"),
-    ipaddress.ip_network("fc00::/7"),
-    ipaddress.ip_network("fe80::/10"),
 )
 
-_HTTP_PRIVATE_MSG = "url must be https unless it is a private or loopback address"
+_HTTP_LOOPBACK_MSG = "url must be https unless it is loopback"
 
 
-def _is_private_ip(addr):
-    """True when addr is a private, link-local, or loopback IP address."""
+def _is_loopback_ip(addr):
+    """True when addr is a loopback IP address (127.0.0.0/8 or ::1)."""
     try:
         ip = ipaddress.ip_address(addr.split("%", 1)[0]) if isinstance(addr, str) else addr
     except ValueError:
         return False
     if getattr(ip, "ipv4_mapped", None) is not None:
         ip = ip.ipv4_mapped
-    return any(ip.version == net.version and ip in net for net in _PRIVATE_NETS)
+    return any(ip.version == net.version and ip in net for net in _LOOPBACK_NETS)
 
 
-class _PrivateHTTPConnection(http.client.HTTPConnection):
-    """Plain HTTP connection restricted to private or loopback IP addresses.
+class _LoopbackHTTPConnection(http.client.HTTPConnection):
+    """Plain HTTP connection restricted to loopback IP addresses.
 
-    Resolves the host once, requires every returned IP to be private/loopback,
+    Resolves the host once, requires every returned IP to be loopback,
     connects directly to that verified sockaddr (eliminating DNS-rebinding
     TOCTOU), and checks getpeername() before returning so Basic-auth
-    credentials are never written to a public peer.
+    credentials are never written to a non-loopback peer.
     """
 
     def connect(self):
         if self._tunnel_host:
             raise EndpointRefused("http proxy tunnel is not allowed")
         infos = socket.getaddrinfo(self.host, self.port, 0, socket.SOCK_STREAM)
-        if not infos or not all(_is_private_ip(info[4][0]) for info in infos):
-            raise EndpointRefused(_HTTP_PRIVATE_MSG)
+        if not infos or not all(_is_loopback_ip(info[4][0]) for info in infos):
+            raise EndpointRefused(_HTTP_LOOPBACK_MSG)
         last_err = None
         for af, socktype, proto, _canonname, sockaddr in infos:
             sock = None
@@ -104,8 +98,8 @@ class _PrivateHTTPConnection(http.client.HTTPConnection):
                 if self.source_address:
                     sock.bind(self.source_address)
                 sock.connect(sockaddr)
-                if not _is_private_ip(sock.getpeername()[0]):
-                    raise EndpointRefused(_HTTP_PRIVATE_MSG)
+                if not _is_loopback_ip(sock.getpeername()[0]):
+                    raise EndpointRefused(_HTTP_LOOPBACK_MSG)
                 try:
                     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 except OSError:
@@ -122,20 +116,20 @@ class _PrivateHTTPConnection(http.client.HTTPConnection):
                     sock.close()
         if last_err is not None:
             raise last_err
-        raise EndpointRefused(_HTTP_PRIVATE_MSG)
+        raise EndpointRefused(_HTTP_LOOPBACK_MSG)
 
 
-class _PrivateHTTPHandler(urllib.request.HTTPHandler):
-    """Enforce the private-address boundary on every plain-HTTP connection."""
+class _LoopbackHTTPHandler(urllib.request.HTTPHandler):
+    """Enforce the loopback-only boundary on every plain-HTTP connection."""
 
     def http_open(self, req):
         if req.has_proxy():
             raise EndpointRefused("http cannot use a proxy")
-        return self.do_open(_PrivateHTTPConnection, req)
+        return self.do_open(_LoopbackHTTPConnection, req)
 
 
 class _HttpsOnlyProxyHandler(urllib.request.ProxyHandler):
-    """Never send plain-HTTP LAN traffic through an environment HTTP proxy."""
+    """Never send plain-HTTP loopback traffic through an environment HTTP proxy."""
 
     def __init__(self):
         proxies = {
@@ -155,7 +149,7 @@ class _NoRedirects(urllib.request.HTTPRedirectHandler):
 
 
 _OPENER = urllib.request.build_opener(
-    _HttpsOnlyProxyHandler, _PrivateHTTPHandler, _NoRedirects
+    _HttpsOnlyProxyHandler, _LoopbackHTTPHandler, _NoRedirects
 )
 
 
@@ -163,7 +157,7 @@ def _validate_url(which, url):
     parts = urllib.parse.urlsplit(url)
     if parts.scheme not in ("http", "https") or not parts.hostname:
         raise EndpointRefused(
-            "public_url must be https" if which == "public" else _HTTP_PRIVATE_MSG
+            "public_url must be https" if which == "public" else _HTTP_LOOPBACK_MSG
         )
     if which == "public" and parts.scheme != "https":
         raise EndpointRefused("public_url must be https")
@@ -172,8 +166,8 @@ def _validate_url(which, url):
             ip = ipaddress.ip_address(parts.hostname.split("%", 1)[0])
         except ValueError:
             ip = None
-        if ip is not None and not _is_private_ip(ip):
-            raise EndpointRefused(_HTTP_PRIVATE_MSG)
+        if ip is not None and not _is_loopback_ip(ip):
+            raise EndpointRefused(_HTTP_LOOPBACK_MSG)
 
 
 def load_config():
@@ -312,8 +306,10 @@ def _save_json(path, data):
 def _post(which, base, cfg, method, params, timeout):
     url = base.rstrip("/") + "/jsonrpc"
     # `public_url` must always be HTTPS. Plain HTTP is allowed only for `url`
-    # when the actual connected address is private or loopback, enforced here
-    # for literal IPs and on the socket in _PrivateHTTPConnection for hostnames.
+    # when the actual connected address is loopback (127.0.0.0/8 or ::1),
+    # enforced here for literal IPs and on the socket in _LoopbackHTTPConnection
+    # for hostnames, so unattended polling and LAN re-probes never send
+    # credentials over plain HTTP to another device on an overlapping network.
     _validate_url(which, url)
     body = {"method": method}
     if params is not None:
@@ -362,8 +358,8 @@ def rpc(cfg, method, params=None, timeout=None):
             if which != state.get("which") or which == "public":
                 _save_json(ENDPOINT_FILE, {"which": which, "since": time.time()})
             return result
-        except AuthError:
-            raise      # not an endpoint problem; do not hammer the public edge with it
+        except (AuthError, EndpointRefused):
+            raise      # auth or policy refusal; do not fail over to another endpoint
         except Exception as e:
             last = e
 

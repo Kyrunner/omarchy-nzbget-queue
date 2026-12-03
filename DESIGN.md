@@ -162,9 +162,14 @@ the public endpoint for 10 minutes, then re-probes, so walking back in the front
 door restores the LAN path unaided. A sticky choice that has gone stale gets one
 full retry rather than staying wedged.
 
-`AuthError` deliberately never triggers failover. Bad credentials are not an
-endpoint problem, and retrying them against a public edge is how you get banned
-by your own defences.
+`AuthError` and `EndpointRefused` deliberately never trigger failover. Bad
+credentials or a refused URL policy are not transient endpoint problems, and
+failing them over to a public edge either hammers your own defences or hides a
+misconfigured endpoint.
+
+Non-loopback `url` endpoints require `https://` with TLS verification so the
+10-minute automatic LAN re-probe cannot leak credentials to another device on a
+foreign network with overlapping private addresses.
 
 ## Credentials
 
