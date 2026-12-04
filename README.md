@@ -30,9 +30,11 @@ Create `~/.config/omarchy-nzbget/config.json`:
 
 | Key | Meaning |
 |-----|---------|
-| `url` | LAN (or local/tunneled) address. Always tried first. Must be `https://` with valid TLS certificate verification (use NZBGet's `SecureControl=yes` or an HTTPS reverse proxy for local or tunneled setups, and install any private CA in the system trust store). Plain `http://` is refused everywhere (including loopback) so a local tunnel whose destination changes can never receive Basic-auth credentials over plain HTTP or look indistinguishable from the original peer. Must not include embedded credentials, query strings, or fragments. |
-| `public_url` | Optional. Used only when `url` is unreachable, so the widget keeps working away from home. Must always be `https://`. On both endpoints, TLS certificates are verified, connections bind to the verified TLS leaf certificate SHA-256 across multi-RPC polls and pinned control actions, proxies and redirects are refused, every request phase (DNS, connect, TLS handshake, headers, body) shares one monotonic deadline, and replies over 4 MiB are dropped. Leave `""` if NZBGet has no public address. |
-| `user` / `password` | NZBGet's ControlUsername / ControlPassword, sent as HTTP Basic auth. |
+| `url` | LAN (or local/tunneled) address. Always tried first. Must be a dedicated single-instance `https://` route with valid TLS certificate verification — either NZBGet's own TLS listener (`SecureControl=yes` with a unique per-instance certificate, installing any private CA in the system trust store) or an HTTPS reverse proxy route statically mapped to one fixed NZBGet instance (never a multi-backend, load-balanced, or dynamically switched proxy route). Plain `http://` is refused everywhere (including loopback) so a local tunnel whose destination changes can never receive Basic-auth credentials over plain HTTP or look indistinguishable from the original peer. Must not include embedded credentials, query strings, or fragments. |
+| `public_url` | Optional. Used only when `url` is unreachable, so the widget keeps working away from home. Must also be a dedicated single-instance `https://` route. On both endpoints, TLS certificates are verified, follow-up requests bind to the verified TLS leaf certificate SHA-256 across multi-RPC polls and pinned control actions, proxies and redirects are refused, every request phase (DNS, connect, TLS handshake, headers, body) shares one monotonic deadline, and replies over 4 MiB are dropped. Leave `""` if NZBGet has no public address. |
+| `cert_sha256` | Optional. Expected SHA-256 fingerprint (64 hex chars, with or without `:` separators) of the `url` peer TLS leaf certificate. When set, every poll, automatic 10-minute LAN re-probe, and control action verifies that exact leaf certificate inside `connect()` before sending Basic-auth credentials or JSON-RPC bytes. Omit or leave `""` to rely on system CA + hostname verification for each new poll's first request (with leaf-certificate pinning across `status`→`listgroups` and pinned UI controls). |
+| `public_cert_sha256` | Optional. Same as `cert_sha256`, for `public_url`. |
+| `user` / `password` | NZBGet's ControlUsername / ControlPassword, sent as HTTP Basic auth. Use distinct credentials per NZBGet instance if you run more than one. |
 
 ### Away from home
 
@@ -46,11 +48,21 @@ because `backend.sh` runs as a fresh process on every poll and would otherwise
 pay a LAN timeout on every one while you are away. After a fallback it stays on
 the public endpoint for 10 minutes, then re-probes the LAN — so coming home
 restores the fast path on its own. Because both `url` and `public_url` require
-verified `https://`, a re-probe on a foreign network or a redirected tunnel
-fails TLS or leaf-certificate verification before any credentials are sent and
-falls back or fails closed cleanly. Local or SSH-tunneled instances must expose
-HTTPS (e.g., NZBGet `SecureControl=yes` or a local TLS proxy). The popup shows
-`remote` while on the public path.
+verified `https://`, every new poll and 10-minute LAN re-probe verifies TLS CA
+trust and hostname before any credentials are sent (falling back cleanly if an
+untrusted or unreachable peer answers on a foreign network). By default, each
+new poll establishes its leaf-certificate pin from that poll's `status`
+handshake — it does not check a remembered leaf pin across separate polls or
+re-probes unless `cert_sha256` (or `public_cert_sha256`) is set in
+`config.json`. Setting `cert_sha256` / `public_cert_sha256` enforces expected
+peer leaf-certificate verification inside `connect()` before credentials are
+transmitted on every poll, re-probe, and control action (failing closed with
+`endpoint changed` if a trusted-CA replacement presents a different leaf). Each
+configured URL must be a dedicated single-instance route — either NZBGet's
+direct TLS listener (`SecureControl=yes` with a unique per-instance certificate)
+or an HTTPS reverse proxy route statically dedicated to one NZBGet backend
+(multi-backend or dynamically switched reverse proxies are unsupported). The
+popup shows `remote` while on the public path.
 
 Bad credentials are never failed over to the public endpoint. Retrying a wrong
 password against your own public edge is a good way to get banned by it.
@@ -58,25 +70,38 @@ password against your own public edge is a good way to get banned by it.
 Each poll computes a 32-hex `endpoint_id` digest over `(endpoint, normalized URL,
 leaf TLS certificate SHA-256)` from the `status` handshake and pins `listgroups`
 (when the queue is busy) to that exact certificate digest right after the TLS
-handshake before sending credentials or RPC bytes, so if a tunnel or server swaps
-certificates between `status` and `listgroups`, the poll fails closed (`endpoint
-changed`) instead of mixing two servers' state. State-changing commands
-(`pause`, `resume`, `limit`) triggered from the popup pass both `--endpoint` and
-`--endpoint-id` from the last successful poll: if the connection drops, the
-config URL changes, or the peer's TLS certificate changes before the click lands,
-the command fails closed in `connect()` before any credentials or RPC bytes are
-transmitted. Direct CLI calls without `--endpoint` only fail over if the first
-endpoint could not be connected to (DNS, TCP, or TLS handshake) before any
-request bytes were sent; once a write has been transmitted, a response timeout,
-dropped connection, or HTTP error stops immediately instead of resending the
-command to the other address.
+handshake before sending credentials or RPC bytes, so if a tunnel or TLS
+endpoint swaps certificates between `status` and `listgroups`, the poll fails
+closed (`endpoint changed`) instead of mixing two endpoints' state.
+State-changing commands (`pause`, `resume`, `limit`) triggered from the popup
+pass both `--endpoint` and `--endpoint-id` from the last successful poll: if the
+connection drops, the config URL or configured `cert_sha256` changes, or the
+peer's TLS certificate changes before the click lands, the command fails closed
+in `connect()` before any credentials or RPC bytes are transmitted. Direct CLI
+calls without `--endpoint` still verify any configured `cert_sha256` /
+`public_cert_sha256` pin pre-send, and only fail over if the first endpoint
+could not be connected to (DNS, TCP, or TLS handshake) before any request bytes
+were sent; once a write has been transmitted, a response timeout, dropped
+connection, or HTTP error stops immediately instead of resending the command to
+the other address.
+
+Note the TLS trust boundary: `endpoint_id` and `cert_sha256` authenticate the
+TLS terminator and URL route. Because NZBGet's JSON-RPC API (`status`,
+`listgroups`, `pausedownload`, `resumedownload`, `rate`) exposes no server
+instance ID or atomic precondition, TLS leaf pinning cannot detect a reverse
+proxy that dynamically switches upstream NZBGet instances behind the same TLS
+certificate. Keeping polls and controls bound to one NZBGet instance therefore
+requires a dedicated single-instance route (direct `SecureControl=yes` with a
+unique per-instance certificate, or a statically mapped 1:1 reverse proxy
+route), with distinct `ControlUsername`/`ControlPassword` per instance as
+defense in depth.
 
 Each poll fetches `status` and (when busy) `listgroups` from the same endpoint
-and verified server certificate: if `listgroups` fails with a transport or HTTP
-error on the first endpoint, its `status` is discarded and both calls are retried
-fresh on the fallback endpoint so the displayed state and `remote` label never
-mix two instances, whereas a peer certificate mismatch fails closed immediately
-(`endpoint changed`).
+and verified TLS peer certificate: if `listgroups` fails with a transport or
+HTTP error on the first endpoint, its `status` is discarded and both calls are
+retried fresh on the fallback endpoint so the displayed state and `remote` label
+never mix two endpoints, whereas a peer certificate mismatch fails closed
+immediately (`endpoint changed`).
 
 Without a `public_url`, leaving the house makes NZBGet unreachable by
 definition, and a red `!` saying so tells you nothing you can act on. So that
@@ -218,7 +243,7 @@ are present and referenced in `README.md`.
 Failures are distinct on purpose — `not configured`, `bad config`,
 `auth failed`, `unreachable`, `timed out`, `response failed`, `http <code>`,
 `public_url must be https`, `url must be https`,
-`invalid url`, `invalid endpoint`, `endpoint not configured`,
+`invalid url`, `invalid endpoint`, `invalid cert pin`, `endpoint not configured`,
 `endpoint changed`, `missing server certificate`, `response too large`, `invalid response`,
 `command rejected` — because a dead downloader and an idle one must never look
 the same.

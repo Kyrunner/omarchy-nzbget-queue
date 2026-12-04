@@ -250,6 +250,27 @@ run "stale re-probe against plain-HTTP server on https:// LAN falls back to publ
 printf '{"which":"public","since":0}' >"$ENDPOINT"
 run "stale re-probe refuses plain-HTTP RFC 1918 LAN url" "$MSG_HTTPS" "{\"url\":\"http://10.0.0.10:6789\",\"public_url\":\"$UT\",$CREDS}"
 
+CERT1_SHA256="$(openssl x509 -in "$WORK/cert.pem" -noout -fingerprint -sha256 | sed 's/^.*=//')"
+printf '{"which":"public","since":0}' >"$ENDPOINT"
+rm -f "$STUB2_LOG"
+run "stale re-probe with cert_sha256 refuses trusted-CA replacement cert" '"error": "endpoint changed"' "{\"url\":\"$UT2\",\"public_url\":\"$UT\",\"cert_sha256\":\"$CERT1_SHA256\",$CREDS}"
+if [ ! -e "$STUB2_LOG" ]; then
+  pass=$((pass + 1)); echo "  ok    trusted-CA replacement LAN endpoint never received credentials on pinned re-probe"
+else
+  fail=$((fail + 1)); echo "  FAIL  trusted-CA replacement LAN endpoint received credentials: '$(cat "$STUB2_LOG")'"
+fi
+
+printf '{"which":"public","since":0}' >"$ENDPOINT"
+run "stale re-probe with matching cert_sha256 restores lan" '"endpoint": "lan"' "{\"url\":\"$UT\",\"public_url\":\"$UT2\",\"cert_sha256\":\"$CERT1_SHA256\",$CREDS}"
+
+rm -f "$STUB_LOG"
+run "malformed cert_sha256 in config is refused pre-network" '"error": "bad config"' "{\"url\":\"$UT\",\"cert_sha256\":\"not-a-sha256\",$CREDS}"
+if [ ! -e "$STUB_LOG" ]; then
+  pass=$((pass + 1)); echo "  ok    malformed cert_sha256 never sent credentials"
+else
+  fail=$((fail + 1)); echo "  FAIL  malformed cert_sha256 reached the endpoint"
+fi
+
 if python3 -B - "$PLUGIN" "$PORT" "$TLS_PORT" "$TLS2_PORT" "$STUB_LOG" "$STUB2_LOG" <<'PY'
 import os, sys, urllib.request
 sys.path.insert(0, sys.argv[1])

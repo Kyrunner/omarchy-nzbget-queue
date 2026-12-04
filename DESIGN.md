@@ -176,10 +176,20 @@ so a tunnel swap between calls fails closed (`endpoint changed`) instead of
 combining two servers' state. If `listgroups` fails with a transport or HTTP error on the
 first endpoint, that `status` is discarded and the fallback endpoint is queried
 fresh for both calls; if the peer TLS certificate changes between `status` and
-`listgroups`, `EndpointRefused("endpoint changed")` fails closed immediately. The
-responding endpoint and its certificate-bound `endpoint_id` are returned directly
-so the displayed state and endpoint label always describe a single instance even
-if the state directory is unwritable.
+`listgroups`, `EndpointRefused("endpoint changed")` fails closed immediately. The responding endpoint and its certificate-bound `endpoint_id` are returned
+directly so the displayed state and endpoint label always describe one verified
+TLS endpoint even if the state directory is unwritable. Optional `cert_sha256`
+and `public_cert_sha256` config keys extend leaf-certificate pinning to the
+initial `status` handshake of every poll, 10-minute LAN re-probe, and unpinned
+control command (verified inside `connect()` before credentials are sent);
+without them, each fresh poll relies on system CA + hostname verification on
+its initial `status` request and pins follow-up `listgroups` and UI controls to
+the observed leaf certificate. Because NZBGet's JSON-RPC API provides no
+instance identifier or atomic precondition, TLS leaf pinning authenticates the
+TLS terminator and route — single-instance binding requires each configured URL
+to be a dedicated single-instance route (direct NZBGet `SecureControl=yes` with
+a unique per-instance certificate, or a statically mapped 1:1 HTTPS reverse
+proxy route that never switches NZBGet backends).
 
 `AuthError`, `EndpointRefused`, and `RpcError` deliberately never trigger
 failover. Bad credentials, a refused URL policy, or a JSON-RPC error returned by
@@ -209,9 +219,12 @@ watchdogs plus `onExited` recovery so a stalled subprocess can never wedge the
 bar or lock control buttons.
 
 All `url` and `public_url` endpoints (including loopback and tunneled setups)
-require verified `https://` with TLS verification so neither a 10-minute
-automatic LAN re-probe nor a redirected local tunnel can send credentials to a
-different server or over plain HTTP.
+require verified `https://` on a dedicated single-instance route so neither a
+10-minute automatic LAN re-probe nor a redirected local tunnel can send
+credentials over plain HTTP or to an untrusted TLS peer; configuring optional
+`cert_sha256` / `public_cert_sha256` additionally rejects any trusted-CA peer
+whose leaf certificate differs before credentials are sent on every poll and
+re-probe.
 
 ## Credentials
 

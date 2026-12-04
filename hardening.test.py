@@ -1746,6 +1746,222 @@ def test_tunnel_swap_certificate_pinning():
             close_pub()
 
 
+def test_config_cert_pinning_across_polls_and_reprobes():
+    """Optional cert_sha256 / public_cert_sha256 pins verify the expected peer leaf
+    certificate inside connect() BEFORE transmitting credentials on fresh polls,
+    automatic 10-minute LAN re-probes, and pinned or unpinned control actions.
+    """
+    lan_bytes = []
+    pub_bytes = []
+    state = {"lan_cert": 1, "pub_cert": 1}
+
+    def read_http_post(conn):
+        conn.settimeout(1.0)
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = conn.recv(4096)
+            if not chunk:
+                return buf, None
+            buf += chunk
+        head, rest = buf.split(b"\r\n\r\n", 1)
+        cl = 0
+        for line in head.decode("latin1").split("\r\n")[1:]:
+            if line.lower().startswith("content-length:"):
+                cl = int(line.split(":", 1)[1].strip())
+        while len(rest) < cl:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            rest += chunk
+        return buf, json.loads(rest[:cl] or b"{}")
+
+    def send_json(conn, obj):
+        body = json.dumps(obj).encode()
+        conn.sendall(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+            + str(len(body)).encode()
+            + b"\r\n\r\n"
+            + body
+        )
+
+    with tempfile.TemporaryDirectory() as work:
+        d1 = os.path.join(work, "c1")
+        d2 = os.path.join(work, "c2")
+        dr = os.path.join(work, "rogue")
+        for d in (d1, d2, dr):
+            os.makedirs(d)
+        c1, k1 = _make_cert(d1)
+        c2, k2 = _make_cert(d2)
+        cr, kr = _make_cert(dr)
+        fp1 = _cert_sha256(c1)
+        fp2 = _cert_sha256(c2)
+        fp1_colon = ":".join(fp1[i:i + 2].upper() for i in range(0, 64, 2))
+        bundle = os.path.join(work, "bundle.pem")
+        with open(bundle, "w") as bf:
+            bf.write(open(c1).read() + open(c2).read())
+
+        ctx1 = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx1.load_cert_chain(c1, k1)
+        ctx2 = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx2.load_cert_chain(c2, k2)
+        ctxr = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctxr.load_cert_chain(cr, kr)
+
+        def make_handler(which_key, log_buf):
+            def handler(conn, _stop):
+                sc = None
+                try:
+                    choice = state[which_key]
+                    ctx = ctx1 if choice == 1 else (ctx2 if choice == 2 else ctxr)
+                    sc = ctx.wrap_socket(conn, server_side=True)
+                    raw, req = read_http_post(sc)
+                    if raw:
+                        log_buf.append(raw)
+                    if req is not None:
+                        method = req.get("method")
+                        res = IDLE_STATUS if method == "status" else ([] if method == "listgroups" else True)
+                        send_json(sc, {"result": res})
+                except OSError:
+                    pass
+                finally:
+                    if sc is not None:
+                        sc.close()
+                    else:
+                        conn.close()
+            return handler
+
+        lan_port, close_lan = _start_raw_tcp_server(make_handler("lan_cert", lan_bytes))
+        pub_port, close_pub = _start_raw_tcp_server(make_handler("pub_cert", pub_bytes))
+        try:
+            cfg_path = os.path.join(work, "config.json")
+            state_root = os.path.join(work, "state")
+            ep_file = os.path.join(state_root, "omarchy-nzbget", "endpoint.json")
+            env = dict(os.environ, OMARCHY_NZBGET_CONFIG=cfg_path, XDG_STATE_HOME=state_root, SSL_CERT_FILE=bundle)
+
+            def write_cfg(obj):
+                with open(cfg_path, "w") as f:
+                    json.dump(obj, f)
+
+            def run_backend(*args):
+                p = subprocess.run([os.path.join(PLUGIN, "backend.sh"), *args], env=env, capture_output=True, text=True, timeout=10)
+                return p.returncode, json.loads(p.stdout)
+
+            # 1. Config pin normalization and strict validation.
+            assert nzbget._normalize_cert_sha256(None) == ""
+            assert nzbget._normalize_cert_sha256("  ") == ""
+            assert nzbget._normalize_cert_sha256(fp1.upper()) == fp1
+            assert nzbget._normalize_cert_sha256(fp1_colon) == fp1
+            for bad_pin in (123, ["a"], "not-hex", fp1[:63], fp1 + "0", "sha256=" + fp1, fp1[:4] + ":" + fp1[4:]):
+                try:
+                    nzbget._normalize_cert_sha256(bad_pin)
+                    raise AssertionError("expected ValueError for bad pin %r" % (bad_pin,))
+                except ValueError:
+                    pass
+                write_cfg({"url": "https://127.0.0.1:%d" % lan_port, "cert_sha256": bad_pin, "user": "u", "password": "p"})
+                lan_bytes.clear()
+                rc, d = run_backend()
+                assert rc != 0 and d["ok"] is False and d["error"] == "bad config", (bad_pin, d)
+                assert lan_bytes == [], "bad cert_sha256 touched network: %r" % (bad_pin,)
+
+            # Direct _post() with a malformed cert_sha256 fails closed pre-network.
+            lan_bytes.clear()
+            try:
+                nzbget._post(
+                    "lan", "https://127.0.0.1:%d" % lan_port,
+                    {"user": "u", "password": "p", "cert_sha256": "bogus"},
+                    "status", None, 2.0,
+                )
+                raise AssertionError("expected EndpointRefused for malformed _post cert_sha256")
+            except nzbget.EndpointRefused as e:
+                assert "invalid cert pin" in str(e), str(e)
+            assert lan_bytes == []
+
+            # 2. Fresh poll with colon-separated uppercase cert_sha256 matches cert1.
+            write_cfg({
+                "url": "https://127.0.0.1:%d" % lan_port,
+                "public_url": "https://127.0.0.1:%d" % pub_port,
+                "cert_sha256": fp1_colon,
+                "public_cert_sha256": fp2,
+                "user": "u",
+                "password": "p",
+            })
+            state["lan_cert"] = 1
+            state["pub_cert"] = 2
+            lan_bytes.clear()
+            pub_bytes.clear()
+            rc, d = run_backend()
+            assert rc == 0 and d["ok"] is True and d["endpoint"] == "lan", d
+            eid1 = d["endpoint_id"]
+            assert len(lan_bytes) == 1 and pub_bytes == []
+
+            # 3. Fresh poll and stale 10-minute LAN re-probe when LAN presents a DIFFERENT
+            #    trusted-CA cert (cert2): MUST fail closed with "endpoint changed" BEFORE
+            #    sending credentials on the very first status request, and never fail over.
+            state["lan_cert"] = 2
+            os.makedirs(os.path.dirname(ep_file), exist_ok=True)
+            with open(ep_file, "w") as f:
+                json.dump({"which": "public", "since": 0}, f)
+            lan_bytes.clear()
+            pub_bytes.clear()
+            rc, d = run_backend()
+            assert rc != 0 and d["ok"] is False and d["error"] == "endpoint changed", d
+            assert lan_bytes == [], "credentials leaked on re-probe before cert_sha256 check: %r" % (lan_bytes,)
+            assert pub_bytes == [], "cert_sha256 mismatch failed over to public_url"
+
+            # 4. Stale 10-minute LAN re-probe when LAN presents an untrusted (rogue) cert:
+            #    fails TLS verification before credentials and falls back to public_url,
+            #    verifying public_cert_sha256 before sending credentials.
+            state["lan_cert"] = 3
+            state["pub_cert"] = 2
+            with open(ep_file, "w") as f:
+                json.dump({"which": "public", "since": 0}, f)
+            lan_bytes.clear()
+            pub_bytes.clear()
+            rc, d = run_backend()
+            assert rc == 0 and d["ok"] is True and d["endpoint"] == "public", d
+            assert lan_bytes == [], "rogue LAN cert received credentials"
+            assert len(pub_bytes) == 1
+
+            # 5. public_cert_sha256 mismatch on public_url fails closed pre-credentials.
+            state["pub_cert"] = 1
+            pub_bytes.clear()
+            lan_bytes.clear()
+            rc, d = run_backend()
+            assert rc != 0 and d["ok"] is False and d["error"] == "endpoint changed", d
+            assert pub_bytes == [], "credentials leaked to mismatched public_cert_sha256 peer"
+
+            # 6. Unpinned CLI control command also enforces cert_sha256 pre-credentials.
+            if os.path.exists(ep_file):
+                os.unlink(ep_file)
+            state["lan_cert"] = 2
+            state["pub_cert"] = 2
+            lan_bytes.clear()
+            pub_bytes.clear()
+            rc, d = run_backend("pause")
+            assert rc != 0 and d["ok"] is False and d["error"] == "endpoint changed", d
+            assert lan_bytes == [], "unpinned control leaked credentials before cert_sha256 check"
+            assert pub_bytes == [], "unpinned control failed over on cert_sha256 mismatch"
+
+            # 7. Pinned UI control fails closed if config cert_sha256 changed even when peer still matches eid1.
+            state["lan_cert"] = 1
+            write_cfg({
+                "url": "https://127.0.0.1:%d" % lan_port,
+                "public_url": "https://127.0.0.1:%d" % pub_port,
+                "cert_sha256": fp2,
+                "user": "u",
+                "password": "p",
+            })
+            lan_bytes.clear()
+            pub_bytes.clear()
+            rc, d = run_backend("pause", "--endpoint", "lan", "--endpoint-id", eid1)
+            assert rc != 0 and d["ok"] is False and d["error"] == "endpoint changed", d
+            assert lan_bytes == [], "pinned control ignored updated config cert_sha256"
+            assert pub_bytes == []
+        finally:
+            close_lan()
+            close_pub()
+
+
 def test_plain_http_loopback_refused_pre_network():
     """Plain HTTP is refused even on loopback before opening a TCP connection."""
     tcp_hits = []
@@ -1791,5 +2007,6 @@ if __name__ == "__main__":
     test_poll_consistent_single_endpoint()
     test_pinned_control_endpoint()
     test_tunnel_swap_certificate_pinning()
+    test_config_cert_pinning_across_polls_and_reprobes()
     test_plain_http_loopback_refused_pre_network()
     print("hardening: all assertions passed")

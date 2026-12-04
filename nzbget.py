@@ -95,6 +95,24 @@ class ResponseFailed(Exception):
 _HTTPS_REQUIRED_MSG = "url must be https"
 _ENDPOINT_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _CERT_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_CERT_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_CERT_SHA256_COLON_RE = re.compile(r"^[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){31}$")
+
+
+def _normalize_cert_sha256(value):
+    """Validate and normalize an optional TLS leaf certificate SHA-256 pin."""
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError("bad config")
+    s = value.strip()
+    if not s:
+        return ""
+    if _CERT_SHA256_HEX_RE.fullmatch(s):
+        return s.lower()
+    if _CERT_SHA256_COLON_RE.fullmatch(s):
+        return s.replace(":", "").lower()
+    raise ValueError("bad config")
 
 
 def is_timeout_error(exc):
@@ -319,12 +337,15 @@ class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
                         raise TimeoutError("timed out")
             # Bind to the verified peer leaf certificate BEFORE returning from
             # connect() so Basic-auth credentials and JSON-RPC commands are never
-            # sent to a tunnel or endpoint whose identity changed.
+            # sent to a tunnel or TLS terminator whose leaf certificate changed.
             der = ssock.getpeercert(binary_form=True)
             if not der:
                 raise EndpointRefused("missing server certificate")
             cert_fp = hashlib.sha256(der).hexdigest()
             if self._cert_state is not None:
+                expected_cert = self._cert_state.get("expected_cert_sha256")
+                if expected_cert and cert_fp != expected_cert:
+                    raise EndpointRefused("endpoint changed")
                 actual_eid = endpoint_id(
                     self._cert_state["which"], self._cert_state["base"], cert_fp
                 )
@@ -467,6 +488,9 @@ def load_config():
             out[key] = val.strip() if key in ("url", "public_url") else val
         else:
             raise ValueError("bad config")
+
+    for key in ("cert_sha256", "public_cert_sha256"):
+        out[key] = _normalize_cert_sha256(cfg.get(key))
 
     if not (out["url"] or out["public_url"]):
         raise ValueError("bad config")
@@ -674,9 +698,16 @@ def _post(
         or not _ENDPOINT_ID_RE.fullmatch(expected_endpoint_id)
     ):
         raise EndpointRefused("invalid endpoint")
+    pin_key = "public_cert_sha256" if which == "public" else "cert_sha256"
+    try:
+        expected_cert_sha256 = _normalize_cert_sha256(cfg.get(pin_key))
+    except ValueError:
+        raise EndpointRefused("invalid cert pin")
     # Every endpoint (`url` and `public_url`, including local or tunneled hosts)
-    # must use verified `https://` and match the peer leaf certificate identity
-    # before Basic-auth credentials or JSON-RPC commands are written.
+    # must use verified `https://` on a dedicated single-instance route and match
+    # any configured leaf pin (`cert_sha256` / `public_cert_sha256`) plus any
+    # follow-up `expected_endpoint_id` before Basic-auth credentials or JSON-RPC
+    # commands are written.
     _validate_url(which, base)
     url = base.rstrip("/") + "/jsonrpc"
     _validate_url(which, url)
@@ -711,6 +742,7 @@ def _post(
     cert_state = {
         "which": which,
         "base": base,
+        "expected_cert_sha256": expected_cert_sha256 or None,
         "expected_endpoint_id": expected_endpoint_id,
         "cert_sha256": None,
         "endpoint_id": None,
@@ -724,6 +756,8 @@ def _post(
                 raise EndpointRefused("redirected")
             if not cert_state.get("cert_sha256") or not cert_state.get("endpoint_id"):
                 raise EndpointRefused("missing server certificate")
+            if expected_cert_sha256 and cert_state["cert_sha256"] != expected_cert_sha256:
+                raise EndpointRefused("endpoint changed")
             if expected_endpoint_id is not None and cert_state["endpoint_id"] != expected_endpoint_id:
                 raise EndpointRefused("endpoint changed")
             if cert_info is not None:
@@ -761,7 +795,15 @@ def _post(
 
 
 def endpoint_id(which, base, cert_sha256):
-    """Stable non-secret identifier binding (endpoint, url, peer cert SHA-256)."""
+    """Stable non-secret identifier binding (endpoint, normalized URL, TLS peer
+    leaf cert SHA-256).
+
+    This identifies the verified TLS terminator and URL route. Because NZBGet's
+    JSON-RPC API exposes no instance identifier or atomic precondition, each
+    configured URL must be a dedicated single-instance route (direct NZBGet
+    `SecureControl=yes` with a unique per-instance certificate, or an HTTPS
+    reverse proxy route statically bound to one NZBGet backend).
+    """
     if not isinstance(cert_sha256, str) or not _CERT_SHA256_RE.fullmatch(cert_sha256):
         raise EndpointRefused("missing server certificate")
     norm = base.rstrip("/") if isinstance(base, str) else ""
@@ -802,15 +844,23 @@ def _endpoint_order(cfg, timeout=None):
 
 
 def poll(cfg, deadline=None):
-    """Fetch a consistent (status, groups, endpoint, base, endpoint_id) snapshot
-    from one verified TLS endpoint and peer certificate.
+    """Fetch a (status, groups, endpoint, base, endpoint_id) snapshot from one
+    verified TLS endpoint and peer leaf certificate.
 
-    Both `status` and (when busy) `listgroups` are fetched from the same
-    endpoint AND bound to the same peer leaf-certificate SHA-256 (`endpoint_id`).
-    If `status` fails with a transport or HTTP error on the first endpoint, the
-    fallback endpoint is queried fresh. If the peer certificate changes between
-    `status` and `listgroups`, `EndpointRefused("endpoint changed")` aborts before
-    sending credentials or mixing state.
+    If `cert_sha256` (for `url`) or `public_cert_sha256` (for `public_url`) is
+    configured, even the initial `status` handshake verifies that expected leaf
+    certificate SHA-256 before credentials are transmitted (across fresh polls
+    and automatic 10-minute LAN re-probes). Otherwise, `status` verifies system
+    CA trust and hostname before sending credentials, and `listgroups` (when
+    busy) pins its connection to that poll's observed `endpoint_id`.
+
+    If `status` or `listgroups` fails with a transport or HTTP error on the
+    first endpoint, its partial result is discarded and the fallback endpoint is
+    queried fresh. Any leaf-certificate mismatch raises
+    `EndpointRefused("endpoint changed")` inside `connect()` before credentials
+    are sent and fails closed immediately. Single-instance consistency requires
+    each configured URL to be a dedicated single-instance route (NZBGet's
+    JSON-RPC API has no instance identifier behind a backend-switching proxy).
     """
     global _LAST_ENDPOINT
     order, state, sticky_public = _endpoint_order(cfg)
@@ -899,10 +949,13 @@ def rpc(
     When `endpoint` ("lan" or "public") is specified, the call is strictly
     pinned to that configured endpoint AND requires `expected_endpoint_id`
     (verified against the TLS leaf certificate SHA-256 inside connect() before
-    any HTTP bytes or credentials are sent): endpoint selection state is ignored,
-    failover is disabled even for pre-send failures, and `endpoint.json` is not
-    modified. This ensures UI actions always target the exact configured
-    instance and server certificate the user saw.
+    any HTTP bytes or credentials are sent, alongside any configured
+    `cert_sha256` / `public_cert_sha256` pin): endpoint selection state is
+    ignored, failover is disabled even for pre-send failures, and `endpoint.json`
+    is not modified. On a dedicated single-instance route, this keeps UI actions
+    bound to the verified TLS peer and route the user saw; because NZBGet's
+    JSON-RPC API has no server-side instance precondition, reverse proxies must
+    not switch NZBGet backends behind the same route/certificate.
 
     Otherwise, by default (`idempotent=False`), failover is permitted only when
     an attempt is proven to have failed during DNS/TCP/TLS connect before any
