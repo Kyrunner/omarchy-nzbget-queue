@@ -14,6 +14,8 @@ import nzbget
 
 
 def out(ok, **kw):
+    if "error" in kw and kw["error"] is not None:
+        kw["error"] = nzbget._clean_text(str(kw["error"]), nzbget.MAX_ERROR_LEN) or "failed"
     print(json.dumps({"ok": ok, **kw}))
     sys.exit(0 if ok else 1)
 

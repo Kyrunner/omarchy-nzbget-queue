@@ -19,7 +19,9 @@ HAS_PUBLIC = False
 
 
 def die(msg):
-    print(json.dumps({"ok": False, "error": msg, "items": [], "count": 0, "bar_text": "",
+    safe_msg = nzbget._clean_text(str(msg), nzbget.MAX_ERROR_LEN) or "error"
+    print(json.dumps({"ok": False, "error": safe_msg, "items": [], "count": 0,
+                      "truncated_count": 0, "bar_text": "",
                       "has_public": HAS_PUBLIC}))
     sys.exit(1)
 
@@ -36,12 +38,16 @@ def main():
 
     try:
         status = nzbget.rpc(cfg, "status")
+        if not isinstance(status, dict):
+            die("invalid response")
         # Only fetch the queue when there is one. An idle NZBGet is the common
         # case and does not need a second round trip to confirm it is empty.
-        busy = (int(status.get("RemainingSizeMB") or 0) > 0
-                or int(status.get("PostJobCount") or 0) > 0
-                or int(status.get("UrlCount") or 0) > 0)
+        busy = (nzbget._safe_float(status.get("RemainingSizeMB")) > 0
+                or nzbget._safe_int(status.get("PostJobCount")) > 0
+                or nzbget._safe_int(status.get("UrlCount")) > 0)
         groups = nzbget.rpc(cfg, "listgroups") if busy else []
+        if groups is not None and not isinstance(groups, list):
+            die("invalid response")
     except nzbget.AuthError:
         die("auth failed")
     except nzbget.EndpointRefused as e:

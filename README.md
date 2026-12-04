@@ -100,6 +100,11 @@ For the same reason, a paused queue shows no ETA at all, and post-processing
 shows `processing` rather than `↓ 0 B/s`, which reads as broken when NZBGet is in
 fact busy unpacking.
 
+The popup renders at most 50 queue items (showing `+N more in queue` when the
+queue is longer) and caps every item name, category, status, and metric field
+before formatting and rendering so a large or malformed server reply cannot
+stall the shared shell.
+
 ## Polling
 
 3s while something is downloading, backing off to 15s when the queue is empty.
@@ -170,10 +175,16 @@ outright rather than written to.
 `textFormat: Text.PlainText`, so a download name or status from the server is
 always drawn as text and never interpreted as markup.
 
+`python3 -B queue-bounds.test.py` and `node QueueBounds.test.js` prove that
+large or malformed queues are capped to 50 items and bounded single-line fields
+both in `nzbget.py` before formatting and in QML (`QueueBounds.js`,
+`NzbgetService.qml`, `Panel.qml`) before rendering.
+
 Failures are distinct on purpose — `not configured`, `bad config`,
 `auth failed`, `unreachable`, `http <code>`, `public_url must be https`,
-`url must be https unless it is loopback`, `response too large` — because a
-dead downloader and an idle one must never look the same.
+`url must be https unless it is loopback`, `response too large`,
+`invalid response` — because a dead downloader and an idle one must never look
+the same.
 
 ## Design
 

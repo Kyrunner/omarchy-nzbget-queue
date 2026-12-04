@@ -39,6 +39,13 @@ that happens to be downloading something.
 The build step is a pure function of `(status, listgroups)`, so a fabricated
 queue tests the real code path rather than a reimplementation of it.
 
+`build()` also caps the formatted queue to 50 items and bounds/sanitises every
+string and numeric field before serialising JSON, and `QueueBounds.js` re-applies
+the same caps in `NzbgetService.qml` and `Panel.qml` (with line-count caps on
+row text). A bounded 4 MiB HTTP response can still contain thousands of tiny
+objects or megabyte-long strings; bounding both rows and fields before
+formatting and rendering keeps the shared shell responsive.
+
 ## What it refuses to invent
 
 **Per-item ETA only for the item actually moving.** NZBGet reports sizes, not

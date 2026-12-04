@@ -5,6 +5,7 @@ import QtQuick.Layouts
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
+import "QueueBounds.js" as Bounds
 
 Panel {
   id: root
@@ -27,6 +28,15 @@ Panel {
   readonly property color accent: Commons.Color.accent
   readonly property color dim: Qt.darker(foreground, 1.55)
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
+
+  // Defensive cap right before Repeater instantiation so an oversized or
+  // malformed model can never expand into hundreds of QML rows in the shell.
+  readonly property int maxVisibleItems: Bounds.MAX_ITEMS
+  readonly property var boundedQueue: Bounds.sanitizeItems(root.svc ? root.svc.items : [], root.maxVisibleItems)
+  readonly property var visibleItems: boundedQueue.items
+  readonly property int hiddenItemCount: root.svc
+                                         ? Math.max(root.svc.truncatedCount || 0, boundedQueue.dropped)
+                                         : boundedQueue.dropped
 
   // Presets in KB/s. 0 is unlimited, which is the state to return to and so
   // deserves to be one click away rather than buried in a number field.
@@ -125,6 +135,8 @@ Panel {
             color: root.urgent
             font.family: root.fontFamily
             wrapMode: Text.WordWrap
+            maximumLineCount: 3
+            elide: Text.ElideRight
           }
 
           Text {
@@ -172,10 +184,12 @@ Panel {
             font.family: root.fontFamily
             font.pixelSize: Style.font.caption
             wrapMode: Text.WordWrap
+            maximumLineCount: 3
+            elide: Text.ElideRight
           }
 
           Repeater {
-            model: root.svc ? root.svc.items : []
+            model: root.visibleItems
             delegate: ColumnLayout {
               required property var modelData
               Layout.fillWidth: true
@@ -188,6 +202,7 @@ Panel {
                 color: root.foreground
                 font.family: root.fontFamily
                 font.bold: modelData.active
+                maximumLineCount: 1
                 elide: Text.ElideRight
               }
 
@@ -199,7 +214,7 @@ Panel {
                 Rectangle {
                   height: parent.height
                   radius: parent.radius
-                  width: parent.width * (modelData.percent / 100)
+                  width: parent.width * (Math.max(0, Math.min(100, modelData.percent)) / 100)
                   color: modelData.paused ? root.dim
                          : (modelData.active ? root.accent : Qt.darker(root.accent, 1.7))
                   Behavior on width { NumberAnimation { duration: Style.duration(400); easing.type: Easing.OutCubic } }
@@ -220,8 +235,22 @@ Panel {
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.caption
                 wrapMode: Text.WordWrap
+                maximumLineCount: 2
+                elide: Text.ElideRight
               }
             }
+          }
+
+          Text {
+            textFormat: Text.PlainText
+            Layout.fillWidth: true
+            visible: !!root.svc && (root.svc.ok || root.svc.stale) && root.hiddenItemCount > 0
+            text: "+" + root.hiddenItemCount + " more in queue"
+            color: root.dim
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+            maximumLineCount: 1
+            elide: Text.ElideRight
           }
 
           PanelSeparator { Layout.fillWidth: true; visible: !!root.svc && root.svc.ok }

@@ -11,7 +11,9 @@ import base64
 import http.client
 import ipaddress
 import json
+import math
 import os
+import re
 import socket
 import stat
 import time
@@ -37,6 +39,21 @@ PUBLIC_TIMEOUT = 10
 # A reply is read up to this many bytes and no further. `listgroups` for a long
 # queue is tens of KB; anything past this is not NZBGet answering us.
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+
+# Caps on what `build()` formats and forwards to QML. A 4 MiB JSON reply can
+# still pack hundreds of thousands of tiny objects or multi-megabyte strings;
+# bounding both the row count and every field before formatting stops a large
+# or hostile queue from stalling the shared shell.
+MAX_QUEUE_ITEMS = 50
+MAX_NAME_LEN = 200
+MAX_CATEGORY_LEN = 64
+MAX_STATUS_LEN = 48
+MAX_METRIC_LEN = 32
+MAX_BAR_TEXT_LEN = 48
+MAX_ERROR_LEN = 160
+_MAX_NUMERIC = 1e12
+_MAX_ETA_SEC = 999 * 86400
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f\u2028\u2029]+")
 
 
 class AuthError(Exception):
@@ -326,7 +343,10 @@ def _post(which, base, cfg, method, params, timeout):
             raw = r.read(MAX_RESPONSE_BYTES + 1)
             if len(raw) > MAX_RESPONSE_BYTES:
                 raise EndpointRefused("response too large")
-            return json.loads(raw).get("result")
+            parsed = json.loads(raw)
+            if not isinstance(parsed, dict):
+                raise EndpointRefused("invalid response")
+            return parsed.get("result")
     except urllib.error.HTTPError as e:
         if e.code in (401, 403):
             raise AuthError("auth failed")
@@ -378,6 +398,57 @@ def current_endpoint():
 
 # ---- formatting -------------------------------------------------------------
 
+def _clean_text(value, max_len):
+    """Coerce a server string to single-line bounded text in O(max_len) time."""
+    if not isinstance(value, str) or max_len <= 0:
+        return ""
+    # Bound the slice before regex/whitespace cleanup so a multi-megabyte
+    # string cannot stall formatting.
+    head = value[:max(max_len * 4, 256)]
+    s = " ".join(_CTRL_RE.sub(" ", head).split())
+    if len(s) <= max_len:
+        return s
+    if max_len == 1:
+        return s[:1]
+    return s[:max_len - 1].rstrip() + "…"
+
+
+def _safe_float(value, default=0.0, lo=0.0, hi=_MAX_NUMERIC):
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        v = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if not math.isfinite(v):
+        return default
+    if lo is not None and v < lo:
+        v = lo
+    if hi is not None and v > hi:
+        v = hi
+    return v
+
+
+def _safe_int(value, default=0, lo=0, hi=int(_MAX_NUMERIC)):
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        if isinstance(value, int):
+            v = value
+        else:
+            f = float(value)
+            if not math.isfinite(f):
+                return default
+            v = int(f)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if lo is not None and v < lo:
+        v = lo
+    if hi is not None and v > hi:
+        v = hi
+    return v
+
+
 def fmt_rate(bytes_per_sec):
     """NZBGet reports DownloadRate in bytes/sec.
 
@@ -388,7 +459,7 @@ def fmt_rate(bytes_per_sec):
     crossing 9->10 and 99->100. Below 10 MB/s the decimal is worth more than the
     stability, because 4.2 and 4.9 are meaningfully different speeds.
     """
-    b = float(bytes_per_sec or 0)
+    b = _safe_float(bytes_per_sec)
     if b <= 0:
         return "0 B/s"
     for unit, div in (("GB/s", 1024 ** 3), ("MB/s", 1024 ** 2), ("KB/s", 1024)):
@@ -402,7 +473,7 @@ def fmt_rate(bytes_per_sec):
 
 def fmt_size(mb):
     """Sizes arrive in MB. Below a gigabyte, decimals are noise."""
-    m = float(mb or 0)
+    m = _safe_float(mb)
     if m >= 1024:
         return "%.1f GB" % (m / 1024)
     return "%d MB" % int(round(m))
@@ -410,9 +481,15 @@ def fmt_size(mb):
 
 def fmt_eta(seconds):
     """No ETA at all beats a fabricated one, so None in means empty string out."""
-    if seconds is None or seconds < 0:
+    if seconds is None or isinstance(seconds, bool):
         return ""
-    s = int(seconds)
+    try:
+        f = float(seconds)
+    except (TypeError, ValueError, OverflowError):
+        return ""
+    if not math.isfinite(f) or f < 0 or f > _MAX_ETA_SEC:
+        return ""
+    s = int(f)
     if s < 60:
         return "%ds" % s
     if s < 3600:
@@ -444,21 +521,26 @@ STATUS_TEXT = {
 
 
 def status_text(raw):
-    return STATUS_TEXT.get(raw or "", (raw or "").replace("_", " ").lower())
+    clean = _clean_text(raw, MAX_STATUS_LEN)
+    if not clean:
+        return ""
+    return STATUS_TEXT.get(clean, _clean_text(clean.replace("_", " ").lower(), MAX_STATUS_LEN))
 
 
 def build(status, groups):
     """Turn a raw (status, listgroups) pair into everything the widget renders.
 
     Split out from the polling so it can be exercised against synthetic queues.
+    Queue length and every string field are capped before formatting so a
+    bounded HTTP reply cannot expand into thousands of rows or oversized text.
     """
-    status = status or {}
-    groups = groups or []
+    status = status if isinstance(status, dict) else {}
+    groups = groups if isinstance(groups, list) else []
 
-    rate = int(status.get("DownloadRate") or 0)
+    rate = _safe_int(status.get("DownloadRate"))
     paused = bool(status.get("DownloadPaused") or status.get("ServerPaused"))
-    remaining_mb = float(status.get("RemainingSizeMB") or 0)
-    post_jobs = int(status.get("PostJobCount") or 0)
+    remaining_mb = _safe_float(status.get("RemainingSizeMB"))
+    post_jobs = _safe_int(status.get("PostJobCount"))
 
     # Overall ETA only means anything while bytes are actually moving. Paused, or
     # mid-repair with the rate at zero, any number here would be a fiction.
@@ -469,24 +551,27 @@ def build(status, groups):
     # has already stopped.
     eta_sec = None
     if rate > 0 and remaining_mb > 0 and not paused:
-        eta_sec = int((remaining_mb * 1024 * 1024) / rate)
+        eta_sec = (remaining_mb * 1024 * 1024) / rate
 
+    total_groups = len(groups)
     items = []
-    for g in groups:
-        size_mb = float(g.get("FileSizeMB") or 0)
-        rem_mb = float(g.get("RemainingSizeMB") or 0)
+    for g in groups[:MAX_QUEUE_ITEMS]:
+        if not isinstance(g, dict):
+            continue
+        size_mb = _safe_float(g.get("FileSizeMB"))
+        rem_mb = _safe_float(g.get("RemainingSizeMB"))
 
         # par2 files sit in the group as *paused*: counted in FileSizeMB and
         # RemainingSizeMB, but only ever downloaded if a repair is needed. Measured
         # against the raw totals, a healthy download finishes at 91% and sits there
         # through the whole unpack looking stalled. Progress has to be measured
         # against what will actually be fetched.
-        paused_mb = float(g.get("PausedSizeMB") or 0)
+        paused_mb = _safe_float(g.get("PausedSizeMB"))
         active_total = max(0.0, size_mb - paused_mb)
         active_rem = max(0.0, rem_mb - paused_mb)
         done_mb = max(0.0, active_total - active_rem)
         pct = int(round((done_mb / active_total) * 100)) if active_total > 0 else 0
-        raw_status = g.get("Status") or ""
+        raw_status = _clean_text(g.get("Status"), MAX_STATUS_LEN)
         # A global pause outranks the group's own status, which lags it by a poll:
         # left alone, a paused queue shows a row still calling itself
         # "downloading". The group is not downloading -- the whole queue stopped.
@@ -498,21 +583,30 @@ def build(status, groups):
         # of it -- a number that looks precise and is not.
         item_eta = None
         if active and rate > 0 and rem_mb > 0:
-            item_eta = int((rem_mb * 1024 * 1024) / rate)
+            item_eta = (rem_mb * 1024 * 1024) / rate
+
+        name = (
+            _clean_text(g.get("NZBName"), MAX_NAME_LEN)
+            or _clean_text(g.get("NZBNicename"), MAX_NAME_LEN)
+            or "unnamed"
+        )
 
         items.append({
-            "id": g.get("NZBID"),
-            "name": g.get("NZBName") or g.get("NZBNicename") or "unnamed",
-            "category": g.get("Category") or "",
-            "size_text": fmt_size(active_total),
-            "done_text": fmt_size(done_mb),
+            "id": _safe_int(g.get("NZBID"), default=None, lo=0, hi=(1 << 63) - 1),
+            "name": name,
+            "category": _clean_text(g.get("Category"), MAX_CATEGORY_LEN),
+            "size_text": _clean_text(fmt_size(active_total), MAX_METRIC_LEN),
+            "done_text": _clean_text(fmt_size(done_mb), MAX_METRIC_LEN),
             "percent": max(0, min(100, pct)),
             "status": "paused" if item_paused else status_text(raw_status),
             "raw_status": raw_status,
             "active": active,
             "paused": item_paused,
-            "eta_text": fmt_eta(item_eta),
+            "eta_text": _clean_text(fmt_eta(item_eta), MAX_METRIC_LEN),
         })
+
+    truncated_count = max(0, total_groups - MAX_QUEUE_ITEMS) if items else 0
+    total_count = len(items) + truncated_count
 
     # What the bar says, in priority order: a fault is handled by the caller, a
     # pause outranks a rate, and post-processing outranks an idle rate of zero --
@@ -528,18 +622,21 @@ def build(status, groups):
     else:
         bar_text = ""
 
+    free_disk_mb = _safe_float(status.get("FreeDiskSpaceMB"))
+
     return {
         "ok": True,
-        "rate_text": fmt_rate(rate),
+        "rate_text": _clean_text(fmt_rate(rate), MAX_METRIC_LEN),
         "rate_bps": rate,
-        "bar_text": bar_text,
+        "bar_text": _clean_text(bar_text, MAX_BAR_TEXT_LEN),
         "paused": paused,
         "post_jobs": post_jobs,
-        "remaining_text": fmt_size(remaining_mb),
-        "eta_text": fmt_eta(eta_sec),
-        "limit_kbps": int(status.get("DownloadLimit") or 0),
-        "free_disk_text": fmt_size(float(status.get("FreeDiskSpaceMB") or 0)),
-        "free_disk_mb": int(status.get("FreeDiskSpaceMB") or 0),
-        "count": len(items),
+        "remaining_text": _clean_text(fmt_size(remaining_mb), MAX_METRIC_LEN),
+        "eta_text": _clean_text(fmt_eta(eta_sec), MAX_METRIC_LEN),
+        "limit_kbps": _safe_int(status.get("DownloadLimit")),
+        "free_disk_text": _clean_text(fmt_size(free_disk_mb), MAX_METRIC_LEN),
+        "free_disk_mb": int(free_disk_mb),
+        "count": total_count,
+        "truncated_count": truncated_count,
         "items": items,
     }

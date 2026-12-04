@@ -2,6 +2,7 @@
 // Knows nothing about how any of it is drawn.
 import QtQuick
 import Quickshell.Io
+import "QueueBounds.js" as Bounds
 
 Item {
   id: svc
@@ -23,6 +24,8 @@ Item {
   property bool paused: false
   property int postJobs: 0
   property var items: []
+  property int totalCount: 0
+  property int truncatedCount: 0
   property bool stale: false
 
   // True only once a failure has persisted past the grace window, or when the
@@ -35,7 +38,7 @@ Item {
   property string busyAction: ""
   property string actionError: ""
 
-  readonly property int count: items ? items.length : 0
+  readonly property int count: totalCount > 0 ? totalCount : (items ? items.length : 0)
   readonly property bool idle: ok && barText === ""
   // Unreachable on a LAN-only config: the laptop has left the house and there
   // is nothing to fall back to. Not a fault anyone can act on from here, which
@@ -55,32 +58,27 @@ Item {
     running: false
     stdout: StdioCollector {
       onStreamFinished: {
-        var raw = this.text ? this.text.trim() : ""
-        if (raw === "") { svc.stale = svc.count > 0; svc.ok = false; svc.error = "no output"; readiness.failed(); return }
-        try {
-          let d = JSON.parse(raw)
-          svc.ok = !!d.ok
-          svc.error = d.error ? String(d.error) : ""
-          if (d.has_public !== undefined) svc.hasPublic = !!d.has_public
-          if (d.ok) {
-            svc.barText = d.bar_text || ""
-            svc.rateText = d.rate_text || "0 B/s"
-            svc.etaText = d.eta_text || ""
-            svc.remainingText = d.remaining_text || ""
-            svc.freeDiskText = d.free_disk_text || ""
-            svc.limitKbps = d.limit_kbps || 0
-            svc.endpoint = d.endpoint || ""
-            svc.paused = !!d.paused
-            svc.postJobs = d.post_jobs || 0
-            svc.items = d.items || []
-            svc.stale = false
-            readiness.succeeded()
-          } else {
-            svc.stale = svc.count > 0
-            readiness.failed()
-          }
-        } catch (e) {
-          svc.ok = false; svc.error = "unparseable"; svc.stale = svc.count > 0
+        var parsed = Bounds.parsePollPayload(this.text)
+        svc.ok = parsed.ok
+        svc.error = parsed.error
+        if (parsed.hasPublic !== undefined) svc.hasPublic = parsed.hasPublic
+        if (parsed.ok) {
+          svc.barText = parsed.barText
+          svc.rateText = parsed.rateText
+          svc.etaText = parsed.etaText
+          svc.remainingText = parsed.remainingText
+          svc.freeDiskText = parsed.freeDiskText
+          svc.limitKbps = parsed.limitKbps
+          svc.endpoint = parsed.endpoint
+          svc.paused = parsed.paused
+          svc.postJobs = parsed.postJobs
+          svc.items = parsed.items
+          svc.totalCount = parsed.totalCount
+          svc.truncatedCount = parsed.truncatedCount
+          svc.stale = false
+          readiness.succeeded()
+        } else {
+          svc.stale = svc.count > 0
           readiness.failed()
         }
       }
@@ -92,10 +90,8 @@ Item {
     running: false
     stdout: StdioCollector {
       onStreamFinished: {
-        var raw = this.text ? this.text.trim() : ""
-        var good = false, msg = "failed"
-        try { let d = JSON.parse(raw); good = !!d.ok; msg = d.error || "failed" } catch (e) {}
-        svc.actionError = good ? "" : String(msg)
+        var parsed = Bounds.parseActionPayload(this.text)
+        svc.actionError = parsed.ok ? "" : parsed.error
         svc.busyAction = ""
         svc.refresh()   // NZBGet is the authority on what actually changed
       }
