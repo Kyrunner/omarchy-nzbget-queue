@@ -71,16 +71,18 @@ def main():
     deadline = time.monotonic() + nzbget.CONTROL_TOTAL_TIMEOUT
     try:
         if action == "pause":
-            res = nzbget.rpc(cfg, "pausedownload", deadline=deadline)
+            res = nzbget.rpc(cfg, "pausedownload", deadline=deadline, idempotent=False)
         elif action == "resume":
-            res = nzbget.rpc(cfg, "resumedownload", deadline=deadline)
+            res = nzbget.rpc(cfg, "resumedownload", deadline=deadline, idempotent=False)
         else:
-            res = nzbget.rpc(cfg, "rate", [kbps], deadline=deadline)
+            res = nzbget.rpc(cfg, "rate", [kbps], deadline=deadline, idempotent=False)
     except nzbget.AuthError:
         out(False, error="auth failed")
     except nzbget.RpcError as e:
         out(False, error=str(e))
     except nzbget.EndpointRefused as e:
+        out(False, error=str(e))
+    except nzbget.ResponseFailed as e:
         out(False, error=str(e))
     except urllib.error.HTTPError as e:
         out(False, error="auth failed" if e.code in (401, 403) else "http %d" % e.code)

@@ -85,6 +85,12 @@ class RpcError(Exception):
     """NZBGet returned a JSON-RPC error object. Never triggers failover."""
 
 
+class ResponseFailed(Exception):
+    """A state-changing request was transmitted to the endpoint, but the reply
+    failed before a valid result arrived. Never triggers failover because the
+    server may already have executed the command."""
+
+
 # Plain HTTP is permitted only for loopback (127.0.0.0/8, ::1). Private LAN
 # ranges (RFC 1918, ULA, link-local, CGNAT) overlap across networks, so
 # unattended polling or automatic LAN re-probes over plain HTTP could send
@@ -293,16 +299,19 @@ class _LoopbackHTTPConnection(http.client.HTTPConnection):
     """
 
     def __init__(self, host, port=None, timeout=socket._GLOBAL_DEFAULT_TIMEOUT,
-                 source_address=None, blocksize=8192, *, deadline=None):
+                 source_address=None, blocksize=8192, *, deadline=None, tx_state=None):
         super().__init__(
             host, port, timeout=timeout, source_address=source_address,
             blocksize=blocksize,
         )
+        self._tx_state = tx_state
         _bind_deadline(self, timeout, deadline)
 
     def connect(self):
         if self._tunnel_host:
             raise EndpointRefused("http proxy tunnel is not allowed")
+        if self._tx_state is not None and not self._tx_state["sent"]:
+            self._tx_state["connecting"] = True
         self.sock = _connect_with_deadline(
             self.host,
             self.port,
@@ -310,6 +319,8 @@ class _LoopbackHTTPConnection(http.client.HTTPConnection):
             source_address=self.source_address,
             require_loopback=True,
         )
+        if self._tx_state is not None:
+            self._tx_state["connecting"] = False
 
     def send(self, data):
         if self.sock is None:
@@ -318,6 +329,9 @@ class _LoopbackHTTPConnection(http.client.HTTPConnection):
             else:
                 raise http.client.NotConnected()
         self.sock.settimeout(_remaining(self._deadline))
+        if self._tx_state is not None:
+            self._tx_state["connecting"] = False
+            self._tx_state["sent"] = True
         super().send(data)
 
 
@@ -326,18 +340,22 @@ class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
     across DNS resolution, TCP connect, TLS handshake, headers, and body."""
 
     def __init__(self, host, port=None, *, timeout=socket._GLOBAL_DEFAULT_TIMEOUT,
-                 source_address=None, context=None, blocksize=8192, deadline=None):
+                 source_address=None, context=None, blocksize=8192, deadline=None,
+                 tx_state=None):
         if context is None:
             context = ssl.create_default_context()
         super().__init__(
             host, port, timeout=timeout, source_address=source_address,
             context=context, blocksize=blocksize,
         )
+        self._tx_state = tx_state
         _bind_deadline(self, timeout, deadline)
 
     def connect(self):
         if self._tunnel_host:
             raise EndpointRefused("proxy tunnel is not allowed")
+        if self._tx_state is not None and not self._tx_state["sent"]:
+            self._tx_state["connecting"] = True
         sock = _connect_with_deadline(
             self.host,
             self.port,
@@ -368,6 +386,8 @@ class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
                         raise TimeoutError("timed out")
             ssock.settimeout(_remaining(self._deadline))
             self.sock = ssock
+            if self._tx_state is not None:
+                self._tx_state["connecting"] = False
         except BaseException:
             if ssock is not None:
                 try:
@@ -388,6 +408,9 @@ class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
             else:
                 raise http.client.NotConnected()
         self.sock.settimeout(_remaining(self._deadline))
+        if self._tx_state is not None:
+            self._tx_state["connecting"] = False
+            self._tx_state["sent"] = True
         super().send(data)
 
 
@@ -398,8 +421,11 @@ class _LoopbackHTTPHandler(urllib.request.HTTPHandler):
         if req.has_proxy() or getattr(req, "_tunnel_host", None):
             raise EndpointRefused("proxy is not allowed")
         dl = getattr(req, "_deadline", None)
+        tx = getattr(req, "_tx_state", None)
         return self.do_open(
-            lambda host, **kw: _LoopbackHTTPConnection(host, deadline=dl, **kw),
+            lambda host, **kw: _LoopbackHTTPConnection(
+                host, deadline=dl, tx_state=tx, **kw
+            ),
             req,
         )
 
@@ -415,10 +441,11 @@ class _DeadlineHTTPSHandler(urllib.request.HTTPSHandler):
         if req.has_proxy() or getattr(req, "_tunnel_host", None):
             raise EndpointRefused("proxy is not allowed")
         dl = getattr(req, "_deadline", None)
+        tx = getattr(req, "_tx_state", None)
         ctx = self._explicit_context
         return self.do_open(
             lambda host, **kw: _DeadlineHTTPSConnection(
-                host, context=ctx, deadline=dl, **kw
+                host, context=ctx, deadline=dl, tx_state=tx, **kw
             ),
             req,
         )
@@ -694,7 +721,7 @@ def _read_bounded_body(resp, deadline):
     return b"".join(chunks)
 
 
-def _post(which, base, cfg, method, params, timeout, deadline=None):
+def _post(which, base, cfg, method, params, timeout, deadline=None, tx_state=None):
     if not isinstance(base, str):
         raise EndpointRefused(
             "public_url must be https" if which == "public" else _HTTP_LOOPBACK_MSG
@@ -735,6 +762,8 @@ def _post(which, base, cfg, method, params, timeout, deadline=None):
 
     req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=headers)
     req._deadline = req_deadline
+    if tx_state is not None:
+        req._tx_state = tx_state
     try:
         with _OPENER.open(req, timeout=rem) as r:
             if r.geturl() != url:
@@ -770,12 +799,19 @@ def _post(which, base, cfg, method, params, timeout, deadline=None):
         raise
 
 
-def rpc(cfg, method, params=None, timeout=None, deadline=None):
+def rpc(cfg, method, params=None, timeout=None, deadline=None, *, idempotent=False):
     """Call NZBGet, preferring the LAN address and falling back to the public one.
 
     Tries at most one attempt per unique configured endpoint in a single
     non-recursive pass, bounded by one monotonic deadline. The endpoint choice
     is cached on disk as an optimisation, never required for termination.
+
+    By default (`idempotent=False`), failover is permitted only when an attempt
+    is proven to have failed during DNS/TCP/TLS connect before any HTTP request
+    bytes were written to the socket; once transmission begins, any transport,
+    timeout, or HTTP failure stops immediately so state-changing commands are
+    never replayed to the second address. Read-only callers (`status`,
+    `listgroups`) pass `idempotent=True`.
     """
     global _LAST_ENDPOINT
     lan = cfg.get("url") or None
@@ -819,8 +855,12 @@ def rpc(cfg, method, params=None, timeout=None, deadline=None):
             attempt_tmo = min(tmo, rem)
         else:
             attempt_tmo = tmo
+        tx_state = {"connecting": False, "sent": False}
         try:
-            result = _post(which, base, cfg, method, params, attempt_tmo, deadline=deadline)
+            result = _post(
+                which, base, cfg, method, params, attempt_tmo,
+                deadline=deadline, tx_state=tx_state,
+            )
             _LAST_ENDPOINT = which
             if which != state.get("which") or (which == "public" and not sticky_public):
                 _save_json(ENDPOINT_FILE, {"which": which, "since": time.time()})
@@ -828,6 +868,21 @@ def rpc(cfg, method, params=None, timeout=None, deadline=None):
         except (AuthError, EndpointRefused, RpcError, ValueError):
             raise  # auth, policy, config, or JSON-RPC error; never fail over
         except Exception as e:
+            if not idempotent:
+                # Fail closed for state-changing requests: only fail over when
+                # the failure happened during connect/DNS/TLS before any HTTP
+                # request bytes were written to the socket.
+                can_failover = (
+                    tx_state["connecting"]
+                    and not tx_state["sent"]
+                    and not isinstance(e, urllib.error.HTTPError)
+                )
+                if not can_failover:
+                    if isinstance(e, urllib.error.HTTPError) or is_timeout_error(e):
+                        raise
+                    if tx_state["sent"]:
+                        raise ResponseFailed("response failed") from e
+                    raise
             last = e
 
     if sticky_public:

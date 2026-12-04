@@ -61,7 +61,7 @@ def main():
 
     deadline = time.monotonic() + nzbget.POLL_TOTAL_TIMEOUT
     try:
-        status = nzbget.rpc(cfg, "status", deadline=deadline)
+        status = nzbget.rpc(cfg, "status", deadline=deadline, idempotent=True)
         if not isinstance(status, dict):
             die("invalid response")
         # Only fetch the queue when there is one. An idle NZBGet is the common
@@ -70,7 +70,7 @@ def main():
                 or nzbget._safe_int(status.get("PostJobCount")) > 0
                 or nzbget._safe_int(status.get("UrlCount")) > 0)
         if busy:
-            groups = nzbget.rpc(cfg, "listgroups", deadline=deadline)
+            groups = nzbget.rpc(cfg, "listgroups", deadline=deadline, idempotent=True)
             if not isinstance(groups, list):
                 die("invalid response")
         else:

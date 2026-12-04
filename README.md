@@ -55,6 +55,12 @@ tunnel, loopback `http://127.0.0.1:6789` is also accepted. The popup shows
 Bad credentials are never failed over to the public endpoint. Retrying a wrong
 password against your own public edge is a good way to get banned by it.
 
+State-changing commands (`pause`, `resume`, `limit`) only fail over if the first
+endpoint could not be connected to (DNS, TCP, or TLS handshake) before any
+request bytes were sent. Once a write has been transmitted, a response timeout,
+dropped connection, or HTTP error stops immediately instead of resending the
+command to the other address.
+
 Without a `public_url`, leaving the house makes NZBGet unreachable by
 definition, and a red `!` saying so tells you nothing you can act on. So that
 one case hides from the bar instead (setting **Hide from the bar when away from
@@ -182,16 +188,17 @@ both in `nzbget.py` before formatting and in QML (`QueueBounds.js`,
 
 `python3 -B hardening.test.py` proves total wall-clock deadlines across slow
 DNS, stalled TLS handshakes, and trickled headers/bodies, non-recursive
-single-pass failover when the state directory is unwritable, JSON-RPC error and
-control result verification, strict CLI/config/URL validation, and clean
-`SIGTERM` timeout reporting.
+single-pass failover when the state directory is unwritable, no post-send
+failover on state-changing control commands, JSON-RPC error and control result
+verification, strict CLI/config/URL validation, and clean `SIGTERM` timeout
+reporting.
 
 `bash license.test.sh` verifies that both the project's MIT `LICENSE` and the
 bundled Apache-2.0 license text for `nzbget.svg` (`LICENSES/Apache-2.0.txt`)
 are present and referenced in `README.md`.
 
 Failures are distinct on purpose — `not configured`, `bad config`,
-`auth failed`, `unreachable`, `timed out`, `http <code>`,
+`auth failed`, `unreachable`, `timed out`, `response failed`, `http <code>`,
 `public_url must be https`, `url must be https unless it is loopback`,
 `invalid url`, `response too large`, `invalid response`, `command rejected` —
 because a dead downloader and an idle one must never look the same.

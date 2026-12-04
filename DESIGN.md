@@ -175,6 +175,13 @@ report it accurately even if the state directory is unwritable.
 failover. Bad credentials, a refused URL policy, or a JSON-RPC error returned by
 NZBGet are not transient endpoint problems, and failing them over to a public
 edge either hammers your own defences or hides a misconfigured endpoint.
+State-changing RPCs (`idempotent=False`, the default for `rpc()`, used by
+`control.py` for `pause`, `resume`, and `limit`) also fail closed once request
+transmission starts: failover is only permitted when DNS, TCP connect, or the
+TLS handshake fails before any HTTP request bytes are written to the socket, so
+a server that executed a command and failed to answer can never cause a second
+write on the other configured address. Read-only polls (`status`, `listgroups`)
+opt into full failover via `idempotent=True`.
 Control commands (`pause`, `resume`, `limit`) require a strict boolean `true`
 result (`false` reports `command rejected`, any other value reports
 `invalid response`), and `listgroups` requires a JSON list.

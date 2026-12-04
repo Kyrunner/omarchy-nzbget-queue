@@ -754,6 +754,307 @@ def test_sigterm_emits_timed_out_json():
         close()
 
 
+def test_write_failover_safety():
+    lan_mode = {"kind": "drop"}
+    lan_methods = []
+    pub_mode = {"kind": "ok"}
+    pub_methods = []
+    rogue_hits = {"n": 0}
+
+    def read_http_post_method(conn):
+        conn.settimeout(1.0)
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+        if b"\r\n\r\n" not in buf:
+            return None
+        head, rest = buf.split(b"\r\n\r\n", 1)
+        cl = 0
+        for line in head.decode("latin1").split("\r\n")[1:]:
+            if line.lower().startswith("content-length:"):
+                cl = int(line.split(":", 1)[1].strip())
+        while len(rest) < cl:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            rest += chunk
+        try:
+            return json.loads(rest[:cl] or b"{}").get("method")
+        except Exception:
+            return None
+
+    def lan_raw_handler(conn, stop):
+        try:
+            method = read_http_post_method(conn)
+            if method is not None:
+                lan_methods.append(method)
+            k = lan_mode["kind"]
+            if k == "drop":
+                pass  # executed, then disconnect before any HTTP response
+            elif k == "http502":
+                conn.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+            elif k == "http302":
+                conn.sendall(
+                    b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/jsonrpc\r\nContent-Length: 0\r\n\r\n"
+                )
+            elif k == "chunked_eof":
+                conn.sendall(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10\r\n{\"res"
+                )
+            elif k == "stall":
+                stop.wait(4.0)
+            else:
+                res = IDLE_STATUS if method == "status" else True
+                body = json.dumps({"result": res}).encode()
+                conn.sendall(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                    + str(len(body)).encode()
+                    + b"\r\n\r\n"
+                    + body
+                )
+        except OSError:
+            pass
+        finally:
+            conn.close()
+
+    with tempfile.TemporaryDirectory() as work:
+        cert, key = _make_cert(work)
+        rogue_dir = os.path.join(work, "rogue")
+        os.makedirs(rogue_dir)
+        rogue_cert, rogue_key = _make_cert(rogue_dir)
+
+        pub_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        pub_ctx.load_cert_chain(cert, key)
+
+        def pub_tls_handler(conn, stop):
+            sc = None
+            try:
+                sc = pub_ctx.wrap_socket(conn, server_side=True)
+                method = read_http_post_method(sc)
+                if method is not None:
+                    pub_methods.append(method)
+                k = pub_mode["kind"]
+                if k == "drop":
+                    pass
+                elif k == "http502":
+                    sc.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                else:
+                    res = IDLE_STATUS if method == "status" else True
+                    body = json.dumps({"result": res}).encode()
+                    sc.sendall(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                        + str(len(body)).encode()
+                        + b"\r\n\r\n"
+                        + body
+                    )
+            except OSError:
+                pass
+            finally:
+                if sc is not None:
+                    sc.close()
+                else:
+                    conn.close()
+
+        rogue_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        rogue_ctx.load_cert_chain(rogue_cert, rogue_key)
+
+        def rogue_tls_handler(conn, stop):
+            sc = None
+            try:
+                sc = rogue_ctx.wrap_socket(conn, server_side=True)
+                if read_http_post_method(sc) is not None:
+                    rogue_hits["n"] += 1
+            except OSError:
+                pass
+            finally:
+                if sc is not None:
+                    sc.close()
+                else:
+                    conn.close()
+
+        lan_port, close_lan = _start_raw_tcp_server(lan_raw_handler)
+        pub_port, close_pub = _start_raw_tcp_server(pub_tls_handler)
+        rogue_port, close_rogue = _start_raw_tcp_server(rogue_tls_handler)
+
+        try:
+            cfg_path = os.path.join(work, "config.json")
+            state_root = os.path.join(work, "state")
+            ep_file = os.path.join(state_root, "omarchy-nzbget", "endpoint.json")
+
+            def write_cfg(url, public_url):
+                with open(cfg_path, "w") as f:
+                    json.dump({
+                        "url": url,
+                        "public_url": public_url,
+                        "user": "u",
+                        "password": "p",
+                    }, f)
+
+            env = dict(
+                os.environ,
+                OMARCHY_NZBGET_CONFIG=cfg_path,
+                XDG_STATE_HOME=state_root,
+                SSL_CERT_FILE=cert,
+            )
+
+            def run_backend(*args):
+                p = subprocess.run(
+                    [os.path.join(PLUGIN, "backend.sh"), *args],
+                    env=env, capture_output=True, text=True, timeout=10,
+                )
+                return p.returncode, json.loads(p.stdout)
+
+            write_cfg("http://127.0.0.1:%d" % lan_port, "https://127.0.0.1:%d" % pub_port)
+
+            # 1. Post-send disconnect on LAN must NEVER resend pause/resume/limit to public_url.
+            lan_mode["kind"] = "drop"
+            for cli_args, expected_method in (
+                (("pause",), "pausedownload"),
+                (("resume",), "resumedownload"),
+                (("limit", "5120"), "rate"),
+            ):
+                lan_methods.clear()
+                pub_methods.clear()
+                rc, d = run_backend(*cli_args)
+                assert rc != 0 and d["ok"] is False and d["error"] == "response failed", (cli_args, d)
+                assert lan_methods == [expected_method], (cli_args, lan_methods)
+                assert pub_methods == [], "post-send drop resent %s to public_url: %r" % (cli_args, pub_methods)
+
+            # 2. Post-send HTTP 502 / 302 on LAN must NEVER resend write to public_url.
+            for mode_name, expected_err in (("http502", "http 502"), ("http302", "http 302")):
+                lan_mode["kind"] = mode_name
+                for cli_args, expected_method in (
+                    (("pause",), "pausedownload"),
+                    (("resume",), "resumedownload"),
+                    (("limit", "1024"), "rate"),
+                ):
+                    lan_methods.clear()
+                    pub_methods.clear()
+                    rc, d = run_backend(*cli_args)
+                    assert rc != 0 and d["ok"] is False and d["error"] == expected_err, (mode_name, cli_args, d)
+                    assert lan_methods == [expected_method], (mode_name, lan_methods)
+                    assert pub_methods == [], "post-send %s resent %s to public_url!" % (mode_name, cli_args)
+
+            # 3. Post-send truncated chunked response (IncompleteRead) must NEVER resend write.
+            lan_mode["kind"] = "chunked_eof"
+            lan_methods.clear()
+            pub_methods.clear()
+            rc, d = run_backend("pause")
+            assert rc != 0 and d["ok"] is False and d["error"] == "response failed", d
+            assert lan_methods == ["pausedownload"], lan_methods
+            assert pub_methods == [], "post-send chunked EOF resent pause to public_url!"
+
+            # 4. Post-send timeout on LAN must NEVER resend write (both default rpc() and control.py).
+            lan_mode["kind"] = "stall"
+            lan_methods.clear()
+            pub_methods.clear()
+            old_ca = os.environ.get("SSL_CERT_FILE")
+            old_dir = nzbget.STATE_DIR
+            old_ep = nzbget.ENDPOINT_FILE
+            os.environ["SSL_CERT_FILE"] = cert
+            nzbget.STATE_DIR = os.path.join(state_root, "omarchy-nzbget")
+            nzbget.ENDPOINT_FILE = ep_file
+            nzbget._LAST_ENDPOINT = None
+            try:
+                cfg_obj = {
+                    "url": "http://127.0.0.1:%d" % lan_port,
+                    "public_url": "https://127.0.0.1:%d" % pub_port,
+                    "user": "u",
+                    "password": "p",
+                }
+                try:
+                    # Default idempotent=False must fail closed after send.
+                    nzbget.rpc(cfg_obj, "pausedownload", timeout=0.3)
+                    raise AssertionError("expected timeout on stalled LAN write")
+                except Exception as e:
+                    assert nzbget.is_timeout_error(e), "expected timeout error, got %r" % (e,)
+                assert lan_methods == ["pausedownload"], lan_methods
+                assert pub_methods == [], "post-send timeout resent pausedownload to public_url!"
+            finally:
+                nzbget.STATE_DIR = old_dir
+                nzbget.ENDPOINT_FILE = old_ep
+                nzbget._LAST_ENDPOINT = None
+                if old_ca is None:
+                    os.environ.pop("SSL_CERT_FILE", None)
+                else:
+                    os.environ["SSL_CERT_FILE"] = old_ca
+
+            lan_methods.clear()
+            pub_methods.clear()
+            rc, d = run_backend("limit", "2048")
+            assert rc != 0 and d["ok"] is False and d["error"] == "timed out", d
+            assert lan_methods == ["rate"], lan_methods
+            assert pub_methods == [], "control.py post-send timeout resent limit to public_url!"
+
+            # 5. Reverse direction: sticky public_url fails post-send over TLS -> never resends to LAN
+            #    and does not clear sticky endpoint state.
+            lan_mode["kind"] = "ok"
+            os.makedirs(state_root, mode=0o700, exist_ok=True)
+            os.chmod(state_root, 0o700)
+            os.makedirs(os.path.dirname(ep_file), mode=0o700, exist_ok=True)
+            os.chmod(os.path.dirname(ep_file), 0o700)
+            with open(ep_file, "w") as f:
+                json.dump({"which": "public", "since": time.time()}, f)
+            for pmode, expected_err in (("drop", "response failed"), ("http502", "http 502")):
+                pub_mode["kind"] = pmode
+                lan_methods.clear()
+                pub_methods.clear()
+                rc, d = run_backend("resume")
+                assert rc != 0 and d["ok"] is False and d["error"] == expected_err, (pmode, d)
+                assert pub_methods == ["resumedownload"], (pmode, pub_methods)
+                assert lan_methods == [], "sticky public post-send %s resent resume to LAN!" % pmode
+                with open(ep_file) as f:
+                    assert json.load(f).get("which") == "public"
+
+            # 6. Pre-send failures STILL fail over cleanly for control.py (0 bytes sent to first server).
+            pub_mode["kind"] = "ok"
+            if os.path.exists(ep_file):
+                os.unlink(ep_file)
+            write_cfg("http://127.0.0.1:1", "https://127.0.0.1:%d" % pub_port)
+            for cli_args, expected_method in (
+                (("pause",), "pausedownload"),
+                (("resume",), "resumedownload"),
+                (("limit", "5120"), "rate"),
+            ):
+                if os.path.exists(ep_file):
+                    os.unlink(ep_file)
+                pub_methods.clear()
+                rc, d = run_backend(*cli_args)
+                assert rc == 0 and d["ok"] is True, (cli_args, d)
+                assert pub_methods == [expected_method], (cli_args, pub_methods)
+
+            # Untrusted TLS cert on LAN fails during TLS handshake before send -> fails over safely.
+            if os.path.exists(ep_file):
+                os.unlink(ep_file)
+            rogue_hits["n"] = 0
+            pub_methods.clear()
+            write_cfg("https://127.0.0.1:%d" % rogue_port, "https://127.0.0.1:%d" % pub_port)
+            rc, d = run_backend("pause")
+            assert rc == 0 and d["ok"] is True, d
+            assert rogue_hits["n"] == 0, "untrusted TLS server received HTTP request!"
+            assert pub_methods == ["pausedownload"], pub_methods
+
+            # 7. Read-only poll.py (idempotent=True) STILL fails over on post-send drop / HTTP 502.
+            write_cfg("http://127.0.0.1:%d" % lan_port, "https://127.0.0.1:%d" % pub_port)
+            for lmode in ("drop", "http502"):
+                if os.path.exists(ep_file):
+                    os.unlink(ep_file)
+                lan_mode["kind"] = lmode
+                lan_methods.clear()
+                pub_methods.clear()
+                rc, d = run_backend()
+                assert rc == 0 and d["ok"] is True and d["endpoint"] == "public", (lmode, d)
+                assert lan_methods == ["status"], (lmode, lan_methods)
+                assert pub_methods == ["status"], (lmode, pub_methods)
+        finally:
+            close_lan()
+            close_pub()
+            close_rogue()
+
+
 if __name__ == "__main__":
     test_slow_trickle_header_and_body_deadlines()
     test_tls_handshake_and_tls_body_deadlines()
@@ -766,4 +1067,5 @@ if __name__ == "__main__":
     test_corrupt_and_future_state_files()
     test_null_credentials_config_and_url_validation()
     test_sigterm_emits_timed_out_json()
+    test_write_failover_safety()
     print("hardening: all assertions passed")
