@@ -30,8 +30,8 @@ Create `~/.config/omarchy-nzbget/config.json`:
 
 | Key | Meaning |
 |-----|---------|
-| `url` | LAN (or local) address. Always tried first. Must be `https://` unless the actual connected address is loopback (`127.0.0.0/8` or `::1`, enforced on the socket before any credentials are sent), so unattended polling and automatic LAN re-probes never send credentials over plain HTTP to another device on an overlapping private network. Must not include embedded credentials, query strings, or fragments. |
-| `public_url` | Optional. Used only when `url` is unreachable, so the widget keeps working away from home. Must always be `https://`. On both endpoints, TLS certificates are verified, proxies and redirects are refused, every request phase (DNS, connect, TLS handshake, headers, body) shares one monotonic deadline, and replies over 4 MiB are dropped. Leave `""` if NZBGet has no public address. |
+| `url` | LAN (or local/tunneled) address. Always tried first. Must be `https://` with valid TLS certificate verification (use NZBGet's `SecureControl=yes` or an HTTPS reverse proxy for local or tunneled setups, and install any private CA in the system trust store). Plain `http://` is refused everywhere (including loopback) so a local tunnel whose destination changes can never receive Basic-auth credentials over plain HTTP or look indistinguishable from the original peer. Must not include embedded credentials, query strings, or fragments. |
+| `public_url` | Optional. Used only when `url` is unreachable, so the widget keeps working away from home. Must always be `https://`. On both endpoints, TLS certificates are verified, connections bind to the verified TLS leaf certificate SHA-256 across multi-RPC polls and pinned control actions, proxies and redirects are refused, every request phase (DNS, connect, TLS handshake, headers, body) shares one monotonic deadline, and replies over 4 MiB are dropped. Leave `""` if NZBGet has no public address. |
 | `user` / `password` | NZBGet's ControlUsername / ControlPassword, sent as HTTP Basic auth. |
 
 ### Away from home
@@ -45,31 +45,38 @@ The choice is remembered in `~/.local/state/omarchy-nzbget/endpoint.json`,
 because `backend.sh` runs as a fresh process on every poll and would otherwise
 pay a LAN timeout on every one while you are away. After a fallback it stays on
 the public endpoint for 10 minutes, then re-probes the LAN — so coming home
-restores the fast path on its own. Because non-loopback `url` endpoints require
-`https://` with TLS certificate verification, a re-probe on a foreign network
-with overlapping private addresses fails TLS verification before any credentials
-are sent and falls back to `public_url`. For a local NZBGet instance or SSH
-tunnel, loopback `http://127.0.0.1:6789` is also accepted. The popup shows
+restores the fast path on its own. Because both `url` and `public_url` require
+verified `https://`, a re-probe on a foreign network or a redirected tunnel
+fails TLS or leaf-certificate verification before any credentials are sent and
+falls back or fails closed cleanly. Local or SSH-tunneled instances must expose
+HTTPS (e.g., NZBGet `SecureControl=yes` or a local TLS proxy). The popup shows
 `remote` while on the public path.
 
 Bad credentials are never failed over to the public endpoint. Retrying a wrong
 password against your own public edge is a good way to get banned by it.
 
-State-changing commands (`pause`, `resume`, `limit`) triggered from the popup
-are pinned to the exact configured endpoint (`--endpoint` and `--endpoint-id`)
-shown by the last successful poll: if the connection drops, the sticky window
-expires, or the config URL changes before the click lands, the command fails
-closed instead of acting on a different configured instance. Direct CLI calls
-without `--endpoint` only fail over if the first endpoint could not be
-connected to (DNS, TCP, or TLS handshake) before any request bytes were sent;
-once a write has been transmitted, a response timeout, dropped connection, or
-HTTP error stops immediately instead of resending the command to the other
-address.
+Each poll computes a 32-hex `endpoint_id` digest over `(endpoint, normalized URL,
+leaf TLS certificate SHA-256)` from the `status` handshake and pins `listgroups`
+(when the queue is busy) to that exact certificate digest right after the TLS
+handshake before sending credentials or RPC bytes, so if a tunnel or server swaps
+certificates between `status` and `listgroups`, the poll fails closed (`endpoint
+changed`) instead of mixing two servers' state. State-changing commands
+(`pause`, `resume`, `limit`) triggered from the popup pass both `--endpoint` and
+`--endpoint-id` from the last successful poll: if the connection drops, the
+config URL changes, or the peer's TLS certificate changes before the click lands,
+the command fails closed in `connect()` before any credentials or RPC bytes are
+transmitted. Direct CLI calls without `--endpoint` only fail over if the first
+endpoint could not be connected to (DNS, TCP, or TLS handshake) before any
+request bytes were sent; once a write has been transmitted, a response timeout,
+dropped connection, or HTTP error stops immediately instead of resending the
+command to the other address.
 
-Each poll fetches `status` and (when busy) `listgroups` from the same endpoint:
-if `listgroups` fails on the first endpoint, its `status` is discarded and both
-calls are retried fresh on the fallback endpoint so the displayed state and
-`remote` label never mix two instances.
+Each poll fetches `status` and (when busy) `listgroups` from the same endpoint
+and verified server certificate: if `listgroups` fails with a transport or HTTP
+error on the first endpoint, its `status` is discarded and both calls are retried
+fresh on the fallback endpoint so the displayed state and `remote` label never
+mix two instances, whereas a peer certificate mismatch fails closed immediately
+(`endpoint changed`).
 
 Without a `public_url`, leaving the house makes NZBGet unreachable by
 definition, and a red `!` saying so tells you nothing you can act on. So that
@@ -163,10 +170,10 @@ records which address last worked. It reads its config and never edits it.
 `backend.sh` is the whole network surface, so it can be run over SSH:
 
 ```bash
-./backend.sh                                 # rate, queue and disk, as JSON
-./backend.sh pause [--endpoint lan|public]
-./backend.sh resume [--endpoint lan|public]
-./backend.sh limit 5120 [--endpoint lan|public]   # KB/s; 0 = unlimited
+./backend.sh                                            # rate, queue and disk, as JSON
+./backend.sh pause [--endpoint lan|public --endpoint-id <id>]
+./backend.sh resume [--endpoint lan|public --endpoint-id <id>]
+./backend.sh limit 5120 [--endpoint lan|public --endpoint-id <id>]   # KB/s; 0 = unlimited
 ```
 
 Delete `~/.local/state/omarchy-nzbget/endpoint.json` to force a LAN re-probe.
@@ -176,11 +183,10 @@ including the `has_public` flag the bar uses to tell "away from home" from
 "broken".
 
 `bash endpoint-safety.test.sh` proves where the credentials may go: never over
-plain HTTP to any non-loopback address (including RFC 1918 private LAN IPs),
-never to a plain-HTTP public address, never to a foreign LAN endpoint with an
-untrusted TLS certificate during automatic re-probes, never along a redirect,
-and never into a reply larger than 4 MiB. It runs over real TLS against local
-stub servers.
+plain HTTP (including loopback and RFC 1918 private LAN IPs), never to an
+untrusted TLS peer, never to a peer whose TLS certificate identity changed
+(`endpoint changed`), never along a redirect, and never into a reply larger than
+4 MiB. It runs over real TLS against local stub servers.
 
 `bash state-write-safety.test.sh` proves what the state writes refuse to do: a
 symlink planted at the temp name is never followed, a symlinked state file is
@@ -211,9 +217,9 @@ are present and referenced in `README.md`.
 
 Failures are distinct on purpose — `not configured`, `bad config`,
 `auth failed`, `unreachable`, `timed out`, `response failed`, `http <code>`,
-`public_url must be https`, `url must be https unless it is loopback`,
+`public_url must be https`, `url must be https`,
 `invalid url`, `invalid endpoint`, `endpoint not configured`,
-`endpoint changed`, `response too large`, `invalid response`,
+`endpoint changed`, `missing server certificate`, `response too large`, `invalid response`,
 `command rejected` — because a dead downloader and an idle one must never look
 the same.
 

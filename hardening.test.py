@@ -5,6 +5,7 @@ config/URL hygiene, and SIGTERM handling.
     python3 -B hardening.test.py
 """
 
+import hashlib
 import http.server
 import json
 import os
@@ -52,6 +53,12 @@ def _make_cert(work_dir):
     return cert, key
 
 
+def _cert_sha256(cert_path):
+    with open(cert_path, "r", encoding="utf-8") as f:
+        der = ssl.PEM_cert_to_DER_cert(f.read())
+    return hashlib.sha256(der).hexdigest()
+
+
 def _start_raw_tcp_server(handler_fn):
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -86,72 +93,94 @@ def _start_raw_tcp_server(handler_fn):
 
 
 def test_slow_trickle_header_and_body_deadlines():
-    # Trickle HTTP headers 1 byte every 0.08s: must trip total deadline, not reset per recv.
-    def trickle_headers(conn, stop):
+    # Trickle TLS/HTTP headers 1 byte every 0.08s: must trip total deadline, not reset per recv.
+    with tempfile.TemporaryDirectory() as work:
+        cert, key = _make_cert(work)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(cert, key)
+        old_ca = os.environ.get("SSL_CERT_FILE")
+        os.environ["SSL_CERT_FILE"] = cert
         try:
-            conn.settimeout(1.0)
+            def trickle_headers(conn, stop):
+                sc = None
+                try:
+                    sc = ctx.wrap_socket(conn, server_side=True)
+                    sc.settimeout(1.0)
+                    try:
+                        sc.recv(4096)
+                    except OSError:
+                        pass
+                    payload = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 16\r\n\r\n{\"result\": true}"
+                    for b in payload:
+                        if stop.is_set():
+                            break
+                        sc.sendall(bytes([b]))
+                        time.sleep(0.08)
+                except OSError:
+                    pass
+                finally:
+                    if sc is not None:
+                        sc.close()
+                    else:
+                        conn.close()
+
+            port_h, close_h = _start_raw_tcp_server(trickle_headers)
             try:
-                conn.recv(4096)
-            except OSError:
-                pass
-            payload = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 16\r\n\r\n{\"result\": true}"
-            for b in payload:
-                if stop.is_set():
-                    break
-                conn.sendall(bytes([b]))
-                time.sleep(0.08)
-        except OSError:
-            pass
-        finally:
-            conn.close()
+                t0 = time.monotonic()
+                try:
+                    nzbget._post("lan", "https://127.0.0.1:%d" % port_h, {}, "status", None, 0.35)
+                    raise AssertionError("expected TimeoutError on slow-trickle headers")
+                except Exception as e:
+                    elapsed = time.monotonic() - t0
+                    assert nzbget.is_timeout_error(e), "expected timeout error, got %r" % (e,)
+                    assert elapsed < 1.2, "header trickle exceeded deadline: %.2fs" % elapsed
+            finally:
+                close_h()
 
-    port_h, close_h = _start_raw_tcp_server(trickle_headers)
-    try:
-        t0 = time.monotonic()
-        try:
-            nzbget._post("lan", "http://127.0.0.1:%d" % port_h, {}, "status", None, 0.35)
-            raise AssertionError("expected TimeoutError on slow-trickle headers")
-        except Exception as e:
-            elapsed = time.monotonic() - t0
-            assert nzbget.is_timeout_error(e), "expected timeout error, got %r" % (e,)
-            assert elapsed < 1.2, "header trickle exceeded deadline: %.2fs" % elapsed
-    finally:
-        close_h()
+            # Trickle HTTP body 1 byte every 0.08s after fast headers.
+            def trickle_body(conn, stop):
+                sc = None
+                try:
+                    sc = ctx.wrap_socket(conn, server_side=True)
+                    sc.settimeout(1.0)
+                    try:
+                        sc.recv(4096)
+                    except OSError:
+                        pass
+                    sc.sendall(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 40\r\n\r\n"
+                    )
+                    body = b'{"result": {"DownloadRate": 0000000000}}'
+                    for b in body:
+                        if stop.is_set():
+                            break
+                        sc.sendall(bytes([b]))
+                        time.sleep(0.08)
+                except OSError:
+                    pass
+                finally:
+                    if sc is not None:
+                        sc.close()
+                    else:
+                        conn.close()
 
-    # Trickle HTTP body 1 byte every 0.08s after fast headers.
-    def trickle_body(conn, stop):
-        try:
-            conn.settimeout(1.0)
+            port_b, close_b = _start_raw_tcp_server(trickle_body)
             try:
-                conn.recv(4096)
-            except OSError:
-                pass
-            conn.sendall(
-                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 40\r\n\r\n"
-            )
-            body = b'{"result": {"DownloadRate": 0000000000}}'
-            for b in body:
-                if stop.is_set():
-                    break
-                conn.sendall(bytes([b]))
-                time.sleep(0.08)
-        except OSError:
-            pass
+                t0 = time.monotonic()
+                try:
+                    nzbget._post("lan", "https://127.0.0.1:%d" % port_b, {}, "status", None, 0.35)
+                    raise AssertionError("expected TimeoutError on slow-trickle body")
+                except Exception as e:
+                    elapsed = time.monotonic() - t0
+                    assert nzbget.is_timeout_error(e), "expected timeout error, got %r" % (e,)
+                    assert elapsed < 1.2, "body trickle exceeded deadline: %.2fs" % elapsed
+            finally:
+                close_b()
         finally:
-            conn.close()
-
-    port_b, close_b = _start_raw_tcp_server(trickle_body)
-    try:
-        t0 = time.monotonic()
-        try:
-            nzbget._post("lan", "http://127.0.0.1:%d" % port_b, {}, "status", None, 0.35)
-            raise AssertionError("expected TimeoutError on slow-trickle body")
-        except Exception as e:
-            elapsed = time.monotonic() - t0
-            assert nzbget.is_timeout_error(e), "expected timeout error, got %r" % (e,)
-            assert elapsed < 1.2, "body trickle exceeded deadline: %.2fs" % elapsed
-    finally:
-        close_b()
+            if old_ca is None:
+                os.environ.pop("SSL_CERT_FILE", None)
+            else:
+                os.environ["SSL_CERT_FILE"] = old_ca
 
 
 def test_tls_handshake_and_tls_body_deadlines():
@@ -239,7 +268,7 @@ def test_blocked_dns_deadline():
     try:
         t0 = time.monotonic()
         try:
-            nzbget._post("lan", "http://blocked.invalid:6789", {}, "status", None, 0.3)
+            nzbget._post("lan", "https://blocked.invalid:6789", {}, "status", None, 0.3)
             raise AssertionError("expected TimeoutError on blocked DNS")
         except Exception as e:
             elapsed = time.monotonic() - t0
@@ -274,34 +303,45 @@ def test_shared_deadline_across_multi_rpc():
         def log_message(self, *args):
             pass
 
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlowListHandler)
-    port = srv.server_address[1]
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    try:
-        cfg = {"url": "http://127.0.0.1:%d" % port, "public_url": "", "user": "", "password": ""}
-        nzbget._LAST_ENDPOINT = None
-        t0 = time.monotonic()
-        dl = t0 + 0.55
-        st = nzbget.rpc(cfg, "status", deadline=dl)
-        assert isinstance(st, dict)
+    with tempfile.TemporaryDirectory() as work:
+        cert, key = _make_cert(work)
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlowListHandler)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(cert, key)
+        srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        old_ca = os.environ.get("SSL_CERT_FILE")
+        os.environ["SSL_CERT_FILE"] = cert
         try:
-            nzbget.rpc(cfg, "listgroups", deadline=dl)
-            raise AssertionError("expected TimeoutError on second RPC sharing deadline")
-        except Exception as e:
-            elapsed = time.monotonic() - t0
-            assert nzbget.is_timeout_error(e), "expected timeout error, got %r" % (e,)
-            assert elapsed < 1.0, "shared deadline exceeded: %.2fs" % elapsed
-    finally:
-        srv.shutdown()
-        srv.server_close()
+            cfg = {"url": "https://127.0.0.1:%d" % port, "public_url": "", "user": "", "password": ""}
+            nzbget._LAST_ENDPOINT = None
+            t0 = time.monotonic()
+            dl = t0 + 0.55
+            st = nzbget.rpc(cfg, "status", deadline=dl)
+            assert isinstance(st, dict)
+            try:
+                nzbget.rpc(cfg, "listgroups", deadline=dl)
+                raise AssertionError("expected TimeoutError on second RPC sharing deadline")
+            except Exception as e:
+                elapsed = time.monotonic() - t0
+                assert nzbget.is_timeout_error(e), "expected timeout error, got %r" % (e,)
+                assert elapsed < 1.0, "shared deadline exceeded: %.2fs" % elapsed
+        finally:
+            if old_ca is None:
+                os.environ.pop("SSL_CERT_FILE", None)
+            else:
+                os.environ["SSL_CERT_FILE"] = old_ca
+            srv.shutdown()
+            srv.server_close()
 
 
 def test_proxy_rejection():
     req = nzbget.urllib.request.Request("http://127.0.0.1:6789/jsonrpc", data=b"{}")
     req.set_proxy("127.0.0.1:8080", "http")
     try:
-        nzbget._LoopbackHTTPHandler().http_open(req)
-        raise AssertionError("expected EndpointRefused for http proxy")
+        nzbget._RefuseHTTPHandler().http_open(req)
+        raise AssertionError("expected EndpointRefused for http request")
     except nzbget.EndpointRefused:
         pass
 
@@ -352,6 +392,9 @@ def test_unwritable_state_dir_non_recursive_failover():
     with tempfile.TemporaryDirectory() as work:
         cert, key = _make_cert(work)
         lan_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), LanHandler)
+        lan_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        lan_ctx.load_cert_chain(cert, key)
+        lan_srv.socket = lan_ctx.wrap_socket(lan_srv.socket, server_side=True)
         lan_port = lan_srv.server_address[1]
         threading.Thread(target=lan_srv.serve_forever, daemon=True).start()
 
@@ -375,7 +418,7 @@ def test_unwritable_state_dir_non_recursive_failover():
             # Case 1: sticky public dead, LAN alive, state dir read-only -> single-pass failover to LAN!
             with open(cfg_path, "w") as f:
                 json.dump({
-                    "url": "http://127.0.0.1:%d" % lan_port,
+                    "url": "https://127.0.0.1:%d" % lan_port,
                     "public_url": "https://127.0.0.1:1",
                     "user": "u",
                     "password": "p",
@@ -391,7 +434,7 @@ def test_unwritable_state_dir_non_recursive_failover():
             # Case 2: both dead + fresh sticky public + read-only state dir -> terminates cleanly (no RecursionError).
             with open(cfg_path, "w") as f:
                 json.dump({
-                    "url": "http://127.0.0.1:1",
+                    "url": "https://127.0.0.1:1",
                     "public_url": "https://127.0.0.1:2",
                     "user": "u",
                     "password": "p",
@@ -409,7 +452,7 @@ def test_unwritable_state_dir_non_recursive_failover():
             calls["pub"] = 0
             with open(cfg_path, "w") as f:
                 json.dump({
-                    "url": "http://127.0.0.1:1",
+                    "url": "https://127.0.0.1:1",
                     "public_url": "https://127.0.0.1:%d" % pub_port,
                     "user": "u",
                     "password": "p",
@@ -480,6 +523,9 @@ def test_jsonrpc_errors_and_control_results():
     with tempfile.TemporaryDirectory() as work:
         cert, key = _make_cert(work)
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        srv_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        srv_ctx.load_cert_chain(cert, key)
+        srv.socket = srv_ctx.wrap_socket(srv.socket, server_side=True)
         port = srv.server_address[1]
         threading.Thread(target=srv.serve_forever, daemon=True).start()
 
@@ -494,7 +540,7 @@ def test_jsonrpc_errors_and_control_results():
             cfg_path = os.path.join(work, "config.json")
             with open(cfg_path, "w") as f:
                 json.dump({
-                    "url": "http://127.0.0.1:%d" % port,
+                    "url": "https://127.0.0.1:%d" % port,
                     "public_url": "https://127.0.0.1:%d" % pub_port,
                     "user": "u",
                     "password": "p",
@@ -568,7 +614,7 @@ def test_malformed_cli_args():
     with tempfile.TemporaryDirectory() as work:
         cfg_path = os.path.join(work, "config.json")
         with open(cfg_path, "w") as f:
-            json.dump({"url": "http://127.0.0.1:1", "user": "u", "password": "p"}, f)
+            json.dump({"url": "https://127.0.0.1:1", "user": "u", "password": "p"}, f)
         env = dict(os.environ, OMARCHY_NZBGET_CONFIG=cfg_path, XDG_STATE_HOME=os.path.join(work, "state"))
 
         def run_backend(*args):
@@ -659,36 +705,40 @@ def test_null_credentials_config_and_url_validation():
         def log_message(self, *args):
             pass
 
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), AuthCheckHandler)
-    port = srv.server_address[1]
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    with tempfile.TemporaryDirectory() as work:
+        cert, key = _make_cert(work)
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), AuthCheckHandler)
+        srv_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        srv_ctx.load_cert_chain(cert, key)
+        srv.socket = srv_ctx.wrap_socket(srv.socket, server_side=True)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
 
-    try:
-        with tempfile.TemporaryDirectory() as work:
+        try:
             cfg_path = os.path.join(work, "config.json")
             # null user and password + whitespace around url -> works with NO Authorization header.
             with open(cfg_path, "w") as f:
                 json.dump({
-                    "url": "  http://127.0.0.1:%d  " % port,
+                    "url": "  https://127.0.0.1:%d  " % port,
                     "public_url": None,
                     "user": None,
                     "password": None,
                 }, f)
-            env = dict(os.environ, OMARCHY_NZBGET_CONFIG=cfg_path, XDG_STATE_HOME=os.path.join(work, "state"))
+            env = dict(os.environ, OMARCHY_NZBGET_CONFIG=cfg_path, XDG_STATE_HOME=os.path.join(work, "state"), SSL_CERT_FILE=cert)
             proc = subprocess.run([os.path.join(PLUGIN, "backend.sh")], env=env, capture_output=True, text=True, timeout=10)
             assert proc.returncode == 0, proc.stderr or proc.stdout
             assert json.loads(proc.stdout)["ok"] is True
             assert seen["auth"] is None, "null credentials sent Authorization header: %r" % (seen["auth"],)
 
             # Bad configs: non-dict, wrong types, oversized > 64 KiB, FIFO, directory.
-            for bad_cfg in ("[]", '{"url": 123}', '{"url": "http://127.0.0.1:1", "user": 42}', '{"url": "http://127.0.0.1:1", "password": []}'):
+            for bad_cfg in ("[]", '{"url": 123}', '{"url": "https://127.0.0.1:1", "user": 42}', '{"url": "https://127.0.0.1:1", "password": []}'):
                 with open(cfg_path, "w") as f:
                     f.write(bad_cfg)
                 p = subprocess.run([os.path.join(PLUGIN, "backend.sh")], env=env, capture_output=True, text=True, timeout=10)
                 assert p.returncode != 0 and json.loads(p.stdout)["error"] == "bad config", (bad_cfg, p.stdout)
 
             with open(cfg_path, "w") as f:
-                f.write('{"url":"http://127.0.0.1:1","pad":"' + ("x" * (nzbget.MAX_CONFIG_BYTES + 100)) + '"}')
+                f.write('{"url":"https://127.0.0.1:1","pad":"' + ("x" * (nzbget.MAX_CONFIG_BYTES + 100)) + '"}')
             p = subprocess.run([os.path.join(PLUGIN, "backend.sh")], env=env, capture_output=True, text=True, timeout=10)
             assert p.returncode != 0 and json.loads(p.stdout)["error"] == "bad config", p.stdout
 
@@ -699,8 +749,12 @@ def test_null_credentials_config_and_url_validation():
             p = subprocess.run([os.path.join(PLUGIN, "backend.sh")], env=env_fifo, capture_output=True, text=True, timeout=5)
             assert p.returncode != 0 and json.loads(p.stdout)["error"] == "bad config", p.stdout
 
-            # Direct _validate_url checks.
+            # Direct _validate_url checks (including plain HTTP on loopback!).
             for bad_url in (
+                "http://127.0.0.1:6789",
+                "http://[::1]:6789",
+                "http://localhost:6789",
+                "http://10.0.0.10:6789",
                 "https://user:pass@127.0.0.1:6791",
                 "https://127.0.0.1:6791?foo=bar",
                 "https://127.0.0.1:6791#frag",
@@ -717,9 +771,9 @@ def test_null_credentials_config_and_url_validation():
                     raise AssertionError("expected EndpointRefused for %r" % bad_url)
                 except nzbget.EndpointRefused:
                     pass
-    finally:
-        srv.shutdown()
-        srv.server_close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 def test_sigterm_emits_timed_out_json():
@@ -734,7 +788,7 @@ def test_sigterm_emits_timed_out_json():
         with tempfile.TemporaryDirectory() as work:
             cfg_path = os.path.join(work, "config.json")
             with open(cfg_path, "w") as f:
-                json.dump({"url": "http://127.0.0.1:%d" % port, "user": "u", "password": "p"}, f)
+                json.dump({"url": "https://127.0.0.1:%d" % port, "user": "u", "password": "p"}, f)
             env = dict(os.environ, OMARCHY_NZBGET_CONFIG=cfg_path, XDG_STATE_HOME=os.path.join(work, "state"))
 
             for script, args in (("poll.py", []), ("control.py", ["pause"])):
@@ -786,48 +840,55 @@ def test_write_failover_safety():
         except Exception:
             return None
 
-    def lan_raw_handler(conn, stop):
-        try:
-            method = read_http_post_method(conn)
-            if method is not None:
-                lan_methods.append(method)
-            k = lan_mode["kind"]
-            if k == "drop":
-                pass  # executed, then disconnect before any HTTP response
-            elif k == "http502":
-                conn.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
-            elif k == "http302":
-                conn.sendall(
-                    b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/jsonrpc\r\nContent-Length: 0\r\n\r\n"
-                )
-            elif k == "chunked_eof":
-                conn.sendall(
-                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10\r\n{\"res"
-                )
-            elif k == "stall":
-                stop.wait(4.0)
-            else:
-                res = IDLE_STATUS if method == "status" else True
-                body = json.dumps({"result": res}).encode()
-                conn.sendall(
-                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
-                    + str(len(body)).encode()
-                    + b"\r\n\r\n"
-                    + body
-                )
-        except OSError:
-            pass
-        finally:
-            conn.close()
-
     with tempfile.TemporaryDirectory() as work:
         cert, key = _make_cert(work)
         rogue_dir = os.path.join(work, "rogue")
         os.makedirs(rogue_dir)
         rogue_cert, rogue_key = _make_cert(rogue_dir)
 
+        lan_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        lan_ctx.load_cert_chain(cert, key)
         pub_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         pub_ctx.load_cert_chain(cert, key)
+
+        def lan_tls_handler(conn, stop):
+            sc = None
+            try:
+                sc = lan_ctx.wrap_socket(conn, server_side=True)
+                method = read_http_post_method(sc)
+                if method is not None:
+                    lan_methods.append(method)
+                k = lan_mode["kind"]
+                if k == "drop":
+                    pass  # executed, then disconnect before any HTTP response
+                elif k == "http502":
+                    sc.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                elif k == "http302":
+                    sc.sendall(
+                        b"HTTP/1.1 302 Found\r\nLocation: https://127.0.0.1:1/jsonrpc\r\nContent-Length: 0\r\n\r\n"
+                    )
+                elif k == "chunked_eof":
+                    sc.sendall(
+                        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10\r\n{\"res"
+                    )
+                elif k == "stall":
+                    stop.wait(4.0)
+                else:
+                    res = IDLE_STATUS if method == "status" else True
+                    body = json.dumps({"result": res}).encode()
+                    sc.sendall(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                        + str(len(body)).encode()
+                        + b"\r\n\r\n"
+                        + body
+                    )
+            except OSError:
+                pass
+            finally:
+                if sc is not None:
+                    sc.close()
+                else:
+                    conn.close()
 
         def pub_tls_handler(conn, stop):
             sc = None
@@ -875,7 +936,7 @@ def test_write_failover_safety():
                 else:
                     conn.close()
 
-        lan_port, close_lan = _start_raw_tcp_server(lan_raw_handler)
+        lan_port, close_lan = _start_raw_tcp_server(lan_tls_handler)
         pub_port, close_pub = _start_raw_tcp_server(pub_tls_handler)
         rogue_port, close_rogue = _start_raw_tcp_server(rogue_tls_handler)
 
@@ -907,7 +968,7 @@ def test_write_failover_safety():
                 )
                 return p.returncode, json.loads(p.stdout)
 
-            write_cfg("http://127.0.0.1:%d" % lan_port, "https://127.0.0.1:%d" % pub_port)
+            write_cfg("https://127.0.0.1:%d" % lan_port, "https://127.0.0.1:%d" % pub_port)
 
             # 1. Post-send disconnect on LAN must NEVER resend pause/resume/limit to public_url.
             lan_mode["kind"] = "drop"
@@ -960,7 +1021,7 @@ def test_write_failover_safety():
             nzbget._LAST_ENDPOINT = None
             try:
                 cfg_obj = {
-                    "url": "http://127.0.0.1:%d" % lan_port,
+                    "url": "https://127.0.0.1:%d" % lan_port,
                     "public_url": "https://127.0.0.1:%d" % pub_port,
                     "user": "u",
                     "password": "p",
@@ -1013,7 +1074,7 @@ def test_write_failover_safety():
             pub_mode["kind"] = "ok"
             if os.path.exists(ep_file):
                 os.unlink(ep_file)
-            write_cfg("http://127.0.0.1:1", "https://127.0.0.1:%d" % pub_port)
+            write_cfg("https://127.0.0.1:1", "https://127.0.0.1:%d" % pub_port)
             for cli_args, expected_method in (
                 (("pause",), "pausedownload"),
                 (("resume",), "resumedownload"),
@@ -1038,7 +1099,7 @@ def test_write_failover_safety():
             assert pub_methods == ["pausedownload"], pub_methods
 
             # 7. Read-only poll.py STILL fails over on post-send drop / HTTP 502.
-            write_cfg("http://127.0.0.1:%d" % lan_port, "https://127.0.0.1:%d" % pub_port)
+            write_cfg("https://127.0.0.1:%d" % lan_port, "https://127.0.0.1:%d" % pub_port)
             for lmode in ("drop", "http502"):
                 if os.path.exists(ep_file):
                     os.unlink(ep_file)
@@ -1097,31 +1158,39 @@ def test_poll_consistent_single_endpoint():
             rest += chunk
         return json.loads(rest[:cl] or b"{}").get("method")
 
-    def lan_handler(conn, _stop):
-        try:
-            method = read_method(conn)
-            if method is not None:
-                lan_calls.append(method)
-            if method == "status":
-                send_json(conn, {"result": lan_status})
-            elif method == "listgroups":
-                m = lan_mode["list"]
-                if m == "ok":
-                    send_json(conn, {"result": lan_groups})
-                elif m == "http502":
-                    conn.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
-                elif m == "null":
-                    send_json(conn, {"result": None})
-                # "drop": close without reply
-        except OSError:
-            pass
-        finally:
-            conn.close()
-
     with tempfile.TemporaryDirectory() as work:
         cert, key = _make_cert(work)
+        lan_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        lan_ctx.load_cert_chain(cert, key)
         pub_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         pub_ctx.load_cert_chain(cert, key)
+        cert_fp = _cert_sha256(cert)
+
+        def lan_handler(conn, _stop):
+            sc = None
+            try:
+                sc = lan_ctx.wrap_socket(conn, server_side=True)
+                method = read_method(sc)
+                if method is not None:
+                    lan_calls.append(method)
+                if method == "status":
+                    send_json(sc, {"result": lan_status})
+                elif method == "listgroups":
+                    m = lan_mode["list"]
+                    if m == "ok":
+                        send_json(sc, {"result": lan_groups})
+                    elif m == "http502":
+                        sc.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                    elif m == "null":
+                        send_json(sc, {"result": None})
+                    # "drop": close without reply
+            except OSError:
+                pass
+            finally:
+                if sc is not None:
+                    sc.close()
+                else:
+                    conn.close()
 
         def pub_handler(conn, _stop):
             sc = None
@@ -1154,7 +1223,7 @@ def test_poll_consistent_single_endpoint():
             cfg_path = os.path.join(work, "config.json")
             state_root = os.path.join(work, "state")
             ep_file = os.path.join(state_root, "omarchy-nzbget", "endpoint.json")
-            lan_url = "http://127.0.0.1:%d" % lan_port
+            lan_url = "https://127.0.0.1:%d" % lan_port
             pub_url = "https://127.0.0.1:%d" % pub_port
 
             def write_cfg(url, public_url):
@@ -1182,7 +1251,7 @@ def test_poll_consistent_single_endpoint():
                 rc, d = run_poll()
                 assert rc == 0 and d["ok"] is True, (lmode, d)
                 assert d["endpoint"] == "public", d
-                assert d["endpoint_id"] == nzbget.endpoint_id("public", pub_url), d
+                assert d["endpoint_id"] == nzbget.endpoint_id("public", pub_url, cert_fp), d
                 assert d["free_disk_mb"] == 2222, "mixed LAN status with public queue: %r" % (d,)
                 assert d["rate_bps"] == 2 * 1024 * 1024, d
                 assert [it["name"] for it in d["items"]] == ["PublicArchive.002"], d
@@ -1217,7 +1286,7 @@ def test_poll_consistent_single_endpoint():
             rc, d = run_poll()
             assert rc == 0 and d["ok"] is True, d
             assert d["endpoint"] == "lan", d
-            assert d["endpoint_id"] == nzbget.endpoint_id("lan", lan_url), d
+            assert d["endpoint_id"] == nzbget.endpoint_id("lan", lan_url, cert_fp), d
             assert d["free_disk_mb"] == 1111, "mixed public status with LAN queue: %r" % (d,)
             assert [it["name"] for it in d["items"]] == ["LanArchive.001"], d
             assert pub_calls == ["status", "listgroups"], pub_calls
@@ -1308,31 +1377,43 @@ def test_pinned_control_endpoint():
 
     with tempfile.TemporaryDirectory() as work:
         cert, key = _make_cert(work)
+        alt_dir = os.path.join(work, "alt")
+        os.makedirs(alt_dir)
+        alt_cert, alt_key = _make_cert(alt_dir)
         rogue_dir = os.path.join(work, "rogue")
         os.makedirs(rogue_dir)
         rogue_cert, rogue_key = _make_cert(rogue_dir)
+        bundle = os.path.join(work, "bundle.pem")
+        with open(bundle, "w") as out_f:
+            out_f.write(open(cert).read() + open(alt_cert).read())
 
+        lan_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        lan_ctx.load_cert_chain(cert, key)
+        alt_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        alt_ctx.load_cert_chain(alt_cert, alt_key)
         pub_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         pub_ctx.load_cert_chain(cert, key)
         rogue_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         rogue_ctx.load_cert_chain(rogue_cert, rogue_key)
 
-        def pub_handler(conn, _stop):
-            sc = None
-            try:
-                sc = pub_ctx.wrap_socket(conn, server_side=True)
-                req = read_req(sc)
-                if req is not None:
-                    method = req.get("method")
-                    pub_cmds.append(method)
-                    reply_for(sc, method, pub_mode["kind"])
-            except OSError:
-                pass
-            finally:
-                if sc is not None:
-                    sc.close()
-                else:
-                    conn.close()
+        def make_tls_handler(ctx, log_list, mode_dict):
+            def handler(conn, _stop):
+                sc = None
+                try:
+                    sc = ctx.wrap_socket(conn, server_side=True)
+                    req = read_req(sc)
+                    if req is not None:
+                        method = req.get("method")
+                        log_list.append(method)
+                        reply_for(sc, method, mode_dict["kind"])
+                except OSError:
+                    pass
+                finally:
+                    if sc is not None:
+                        sc.close()
+                    else:
+                        conn.close()
+            return handler
 
         def rogue_handler(conn, _stop):
             sc = None
@@ -1347,16 +1428,16 @@ def test_pinned_control_endpoint():
                 else:
                     conn.close()
 
-        lan_port, close_lan = _start_raw_tcp_server(make_plain_handler(lan_cmds, lan_mode))
-        alt_port, close_alt = _start_raw_tcp_server(make_plain_handler(alt_cmds, {"kind": "ok"}))
-        pub_port, close_pub = _start_raw_tcp_server(pub_handler)
+        lan_port, close_lan = _start_raw_tcp_server(make_tls_handler(lan_ctx, lan_cmds, lan_mode))
+        alt_port, close_alt = _start_raw_tcp_server(make_tls_handler(alt_ctx, alt_cmds, {"kind": "ok"}))
+        pub_port, close_pub = _start_raw_tcp_server(make_tls_handler(pub_ctx, pub_cmds, pub_mode))
         rogue_port, close_rogue = _start_raw_tcp_server(rogue_handler)
         try:
             cfg_path = os.path.join(work, "config.json")
             state_root = os.path.join(work, "state")
             ep_file = os.path.join(state_root, "omarchy-nzbget", "endpoint.json")
-            lan_url = "http://127.0.0.1:%d" % lan_port
-            alt_url = "http://127.0.0.1:%d" % alt_port
+            lan_url = "https://127.0.0.1:%d" % lan_port
+            alt_url = "https://127.0.0.1:%d" % alt_port
             pub_url = "https://127.0.0.1:%d" % pub_port
             rogue_url = "https://127.0.0.1:%d" % rogue_port
 
@@ -1364,30 +1445,29 @@ def test_pinned_control_endpoint():
                 with open(cfg_path, "w") as f:
                     json.dump({"url": url, "public_url": public_url, "user": "u", "password": "p"}, f)
 
-            env = dict(os.environ, OMARCHY_NZBGET_CONFIG=cfg_path, XDG_STATE_HOME=state_root, SSL_CERT_FILE=cert)
+            env = dict(os.environ, OMARCHY_NZBGET_CONFIG=cfg_path, XDG_STATE_HOME=state_root, SSL_CERT_FILE=bundle)
 
             def run_backend(*args):
                 p = subprocess.run([os.path.join(PLUGIN, "backend.sh"), *args], env=env, capture_output=True, text=True, timeout=10)
                 return p.returncode, json.loads(p.stdout)
 
-            # 1. User polls LAN -> gets endpoint="lan" and endpoint_id.
+            # 1. User polls LAN -> gets endpoint="lan" and 32-hex cert-bound endpoint_id.
             write_cfg(lan_url, pub_url)
             rc, poll_lan = run_backend()
             assert rc == 0 and poll_lan["ok"] is True
             assert poll_lan["endpoint"] == "lan"
             lan_id = poll_lan["endpoint_id"]
-            assert len(lan_id) == 16
+            assert len(lan_id) == 32, lan_id
 
             # Now LAN becomes unreachable (or untrusted TLS) while public_url is healthy.
             # Pinned actions MUST fail closed and NEVER fail over to public_url (not even pre-send!).
-            for dead_lan_url in ("http://127.0.0.1:1", rogue_url):
+            for dead_lan_url in ("https://127.0.0.1:1", rogue_url):
                 write_cfg(dead_lan_url, pub_url)
-                dead_id = nzbget.endpoint_id("lan", dead_lan_url)
+                dead_id = nzbget.endpoint_id("lan", dead_lan_url, "0" * 64)
                 for cli_args in (
                     ("pause", "--endpoint", "lan", "--endpoint-id", dead_id),
                     ("resume", "--endpoint", "lan", "--endpoint-id", dead_id),
                     ("limit", "5120", "--endpoint", "lan", "--endpoint-id", dead_id),
-                    ("pause", "--endpoint", "lan"),
                 ):
                     pub_cmds.clear()
                     rc, d = run_backend(*cli_args)
@@ -1397,10 +1477,11 @@ def test_pinned_control_endpoint():
             # 2. User polls public (while LAN was dead) -> gets endpoint="public" and endpoint_id.
             if os.path.exists(ep_file):
                 os.unlink(ep_file)
-            write_cfg("http://127.0.0.1:1", pub_url)
+            write_cfg("https://127.0.0.1:1", pub_url)
             rc, poll_pub = run_backend()
             assert rc == 0 and poll_pub["ok"] is True and poll_pub["endpoint"] == "public"
             pub_id = poll_pub["endpoint_id"]
+            assert len(pub_id) == 32, pub_id
 
             # Now sticky-public expires (delete endpoint.json) AND LAN comes back online.
             # Pinned action for "public" MUST still hit public_url and NEVER re-select LAN!
@@ -1432,7 +1513,7 @@ def test_pinned_control_endpoint():
             # 4. Pinned endpoint missing from config -> fails closed without touching the other endpoint.
             write_cfg(lan_url, "")
             lan_cmds.clear()
-            rc, d = run_backend("pause", "--endpoint", "public")
+            rc, d = run_backend("pause", "--endpoint", "public", "--endpoint-id", pub_id)
             assert rc != 0 and d["ok"] is False and d["error"] == "endpoint not configured", d
             assert lan_cmds == []
 
@@ -1447,18 +1528,21 @@ def test_pinned_control_endpoint():
                 assert lan_cmds == ["pausedownload"], lan_cmds
                 assert pub_cmds == []
 
-            # 6. Malformed --endpoint / --endpoint-id CLI options are strictly rejected.
+            # 6. Malformed or incomplete --endpoint / --endpoint-id CLI options are strictly rejected.
             for bad_args in (
                 ("pause", "--endpoint"),
-                ("pause", "--endpoint", "other"),
-                ("pause", "--endpoint", "lan", "--endpoint", "public"),
+                ("pause", "--endpoint", "lan"),
+                ("pause", "--endpoint", "public"),
+                ("pause", "--endpoint", "other", "--endpoint-id", lan_id),
+                ("pause", "--endpoint", "lan", "--endpoint", "public", "--endpoint-id", lan_id),
                 ("pause", "--endpoint-id", lan_id),
                 ("pause", "--endpoint", "lan", "--endpoint-id"),
                 ("pause", "--endpoint", "lan", "--endpoint-id", "not-hex"),
+                ("pause", "--endpoint", "lan", "--endpoint-id", lan_id[:16]),
                 ("pause", "--endpoint", "lan", "--endpoint-id", lan_id, "--endpoint-id", lan_id),
-                ("pause", "--endpoint", "lan", "extra"),
-                ("limit", "1024", "--endpoint", "bogus"),
-                ("limit", "--endpoint", "lan", "1024"),
+                ("pause", "--endpoint", "lan", "--endpoint-id", lan_id, "extra"),
+                ("limit", "1024", "--endpoint", "bogus", "--endpoint-id", lan_id),
+                ("limit", "--endpoint", "lan", "--endpoint-id", lan_id, "1024"),
             ):
                 rc, d = run_backend(*bad_args)
                 assert rc != 0 and d["ok"] is False, (bad_args, rc, d)
@@ -1467,6 +1551,228 @@ def test_pinned_control_endpoint():
             close_alt()
             close_pub()
             close_rogue()
+
+
+def test_tunnel_swap_certificate_pinning():
+    """Same URL + same trusted CA bundle, swapped leaf cert between connections:
+    both poll (status->listgroups) and pinned control fail closed BEFORE sending
+    credentials or mixing state from two servers.
+    """
+    state = {"phase": "cert1_only", "conn_num": 0}
+    c1_log = []
+    c2_bytes = []
+    pub_cmds = []
+
+    def read_http_post(conn):
+        conn.settimeout(1.0)
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = conn.recv(4096)
+            if not chunk:
+                return buf, None
+            buf += chunk
+        head, rest = buf.split(b"\r\n\r\n", 1)
+        cl = 0
+        for line in head.decode("latin1").split("\r\n")[1:]:
+            if line.lower().startswith("content-length:"):
+                cl = int(line.split(":", 1)[1].strip())
+        while len(rest) < cl:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            rest += chunk
+        return buf, json.loads(rest[:cl] or b"{}")
+
+    def send_json(conn, obj):
+        body = json.dumps(obj).encode()
+        conn.sendall(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+            + str(len(body)).encode()
+            + b"\r\n\r\n"
+            + body
+        )
+
+    with tempfile.TemporaryDirectory() as work:
+        d1 = os.path.join(work, "s1")
+        d2 = os.path.join(work, "s2")
+        os.makedirs(d1)
+        os.makedirs(d2)
+        c1, k1 = _make_cert(d1)
+        c2, k2 = _make_cert(d2)
+        bundle = os.path.join(work, "bundle.pem")
+        with open(bundle, "w") as bf:
+            bf.write(open(c1).read() + open(c2).read())
+
+        ctx1 = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx1.load_cert_chain(c1, k1)
+        ctx2 = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx2.load_cert_chain(c2, k2)
+
+        def tunnel_handler(conn, _stop):
+            state["conn_num"] += 1
+            num = state["conn_num"]
+            phase = state["phase"]
+            use_c2 = (
+                (phase == "swap_listgroups" and num >= 2)
+                or phase == "cert2_only"
+            )
+            sc = None
+            try:
+                sc = (ctx2 if use_c2 else ctx1).wrap_socket(conn, server_side=True)
+                raw, req = read_http_post(sc)
+                if use_c2:
+                    if raw:
+                        c2_bytes.append(raw)
+                    if req is not None:
+                        method = req.get("method")
+                        res = BUSY_STATUS if method == "status" else ([] if method == "listgroups" else True)
+                        send_json(sc, {"result": res})
+                else:
+                    if req is not None:
+                        method = req.get("method")
+                        c1_log.append(method)
+                        if method == "status":
+                            send_json(sc, {"result": BUSY_STATUS})
+                        elif method == "listgroups":
+                            send_json(sc, {"result": []})
+                        else:
+                            send_json(sc, {"result": True})
+            except OSError:
+                pass
+            finally:
+                if sc is not None:
+                    sc.close()
+                else:
+                    conn.close()
+
+        def pub_handler(conn, _stop):
+            sc = None
+            try:
+                sc = ctx1.wrap_socket(conn, server_side=True)
+                _raw, req = read_http_post(sc)
+                if req is not None:
+                    pub_cmds.append(req.get("method"))
+                    res = IDLE_STATUS if req.get("method") == "status" else True
+                    send_json(sc, {"result": res})
+            except OSError:
+                pass
+            finally:
+                if sc is not None:
+                    sc.close()
+                else:
+                    conn.close()
+
+        tun_port, close_tun = _start_raw_tcp_server(tunnel_handler)
+        pub_port, close_pub = _start_raw_tcp_server(pub_handler)
+        try:
+            cfg_path = os.path.join(work, "config.json")
+            state_root = os.path.join(work, "state")
+            with open(cfg_path, "w") as f:
+                json.dump({
+                    "url": "https://127.0.0.1:%d" % tun_port,
+                    "public_url": "https://127.0.0.1:%d" % pub_port,
+                    "user": "u",
+                    "password": "p",
+                }, f)
+            env = dict(os.environ, OMARCHY_NZBGET_CONFIG=cfg_path, XDG_STATE_HOME=state_root, SSL_CERT_FILE=bundle)
+
+            def run_backend(*args):
+                p = subprocess.run([os.path.join(PLUGIN, "backend.sh"), *args], env=env, capture_output=True, text=True, timeout=10)
+                return p.returncode, json.loads(p.stdout)
+
+            # A. Tunnel serves Server 1 for both status and listgroups -> succeeds and binds eid to cert1.
+            rc, d = run_backend()
+            assert rc == 0 and d["ok"] is True and d["endpoint"] == "lan", d
+            eid1 = d["endpoint_id"]
+            assert eid1 == nzbget.endpoint_id("lan", "https://127.0.0.1:%d" % tun_port, _cert_sha256(c1))
+
+            # B. Tunnel swaps to Server 2 (trusted cert2!) between status and listgroups on the SAME URL:
+            #    must fail closed with "endpoint changed", never fail over to public_url, and send 0 bytes to Server 2!
+            state["phase"] = "swap_listgroups"
+            state["conn_num"] = 0
+            c1_log.clear()
+            c2_bytes.clear()
+            pub_cmds.clear()
+            rc, d = run_backend()
+            assert rc != 0 and d["ok"] is False and d["error"] == "endpoint changed", d
+            assert c1_log == ["status"], c1_log
+            assert c2_bytes == [], "credentials/HTTP leaked to Server 2 on listgroups: %r" % (c2_bytes,)
+            assert pub_cmds == [], "cert swap triggered failover to public_url: %r" % (pub_cmds,)
+
+            # C. Control action pinned to eid1 after tunnel swapped to Server 2 on the SAME URL:
+            #    every action must fail closed with "endpoint changed" and send 0 bytes to Server 2!
+            state["phase"] = "cert2_only"
+            for cli_args in (
+                ("pause", "--endpoint", "lan", "--endpoint-id", eid1),
+                ("resume", "--endpoint", "lan", "--endpoint-id", eid1),
+                ("limit", "1024", "--endpoint", "lan", "--endpoint-id", eid1),
+            ):
+                c2_bytes.clear()
+                pub_cmds.clear()
+                rc, d = run_backend(*cli_args)
+                assert rc != 0 and d["ok"] is False and d["error"] == "endpoint changed", (cli_args, d)
+                assert c2_bytes == [], "credentials/RPC leaked to Server 2 on %r: %r" % (cli_args, c2_bytes)
+                assert pub_cmds == [], "cert swap failed over to public_url on %r" % (cli_args,)
+
+            # Also verify Python-level nzbget.poll() raises EndpointRefused directly on cert swap.
+            state["phase"] = "swap_listgroups"
+            state["conn_num"] = 0
+            c2_bytes.clear()
+            old_ca = os.environ.get("SSL_CERT_FILE")
+            old_dir = nzbget.STATE_DIR
+            old_ep = nzbget.ENDPOINT_FILE
+            os.environ["SSL_CERT_FILE"] = bundle
+            nzbget.STATE_DIR = os.path.join(state_root, "omarchy-nzbget")
+            nzbget.ENDPOINT_FILE = os.path.join(nzbget.STATE_DIR, "endpoint.json")
+            nzbget._LAST_ENDPOINT = None
+            try:
+                cfg_obj = {"url": "https://127.0.0.1:%d" % tun_port, "public_url": "", "user": "u", "password": "p"}
+                try:
+                    nzbget.poll(cfg_obj)
+                    raise AssertionError("expected EndpointRefused from poll() on cert swap")
+                except nzbget.EndpointRefused as e:
+                    assert "endpoint changed" in str(e), str(e)
+                assert c2_bytes == [], "poll() sent bytes to Server 2: %r" % (c2_bytes,)
+            finally:
+                nzbget.STATE_DIR = old_dir
+                nzbget.ENDPOINT_FILE = old_ep
+                nzbget._LAST_ENDPOINT = None
+                if old_ca is None:
+                    os.environ.pop("SSL_CERT_FILE", None)
+                else:
+                    os.environ["SSL_CERT_FILE"] = old_ca
+        finally:
+            close_tun()
+            close_pub()
+
+
+def test_plain_http_loopback_refused_pre_network():
+    """Plain HTTP is refused even on loopback before opening a TCP connection."""
+    tcp_hits = []
+
+    def spy_handler(conn, _stop):
+        try:
+            conn.settimeout(0.5)
+            tcp_hits.append(conn.recv(1024))
+        except OSError:
+            tcp_hits.append(b"")
+        finally:
+            conn.close()
+
+    port, close_spy = _start_raw_tcp_server(spy_handler)
+    try:
+        with tempfile.TemporaryDirectory() as work:
+            cfg_path = os.path.join(work, "config.json")
+            with open(cfg_path, "w") as f:
+                json.dump({"url": "http://127.0.0.1:%d" % port, "user": "u", "password": "p"}, f)
+            env = dict(os.environ, OMARCHY_NZBGET_CONFIG=cfg_path, XDG_STATE_HOME=os.path.join(work, "state"))
+            for args in ([], ["pause"]):
+                p = subprocess.run([os.path.join(PLUGIN, "backend.sh"), *args], env=env, capture_output=True, text=True, timeout=10)
+                d = json.loads(p.stdout)
+                assert p.returncode != 0 and d["ok"] is False and d["error"] == "url must be https", (args, d)
+            assert tcp_hits == [], "plain HTTP loopback touched the socket: %r" % (tcp_hits,)
+    finally:
+        close_spy()
 
 
 if __name__ == "__main__":
@@ -1484,4 +1790,6 @@ if __name__ == "__main__":
     test_write_failover_safety()
     test_poll_consistent_single_endpoint()
     test_pinned_control_endpoint()
+    test_tunnel_swap_certificate_pinning()
+    test_plain_http_loopback_refused_pre_network()
     print("hardening: all assertions passed")

@@ -6,9 +6,9 @@
 # only be checked by eye on the owner's screen.
 #
 #   backend.sh                    poll; print rate, queue and disk
-#   backend.sh pause [--endpoint <lan|public>] [--endpoint-id <id>]
-#   backend.sh resume [--endpoint <lan|public>] [--endpoint-id <id>]
-#   backend.sh limit <kbps> [--endpoint <lan|public>] [--endpoint-id <id>]
+#   backend.sh pause [--endpoint <lan|public> --endpoint-id <id>]
+#   backend.sh resume [--endpoint <lan|public> --endpoint-id <id>]
+#   backend.sh limit <kbps> [--endpoint <lan|public> --endpoint-id <id>]
 #
 #   {"ok":true,"bar_text":"↓ 12.4 MB/s","count":3,"items":[{...}]}
 #   {"ok":false,"error":"not configured","items":[],"count":0}   and a non-zero exit

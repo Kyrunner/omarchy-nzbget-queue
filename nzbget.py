@@ -92,16 +92,9 @@ class ResponseFailed(Exception):
     server may already have executed the command."""
 
 
-# Plain HTTP is permitted only for loopback (127.0.0.0/8, ::1). Private LAN
-# ranges (RFC 1918, ULA, link-local, CGNAT) overlap across networks, so
-# unattended polling or automatic LAN re-probes over plain HTTP could send
-# reusable Basic-auth credentials to a different device on a foreign network.
-_LOOPBACK_NETS = (
-    ipaddress.ip_network("127.0.0.0/8"),
-    ipaddress.ip_network("::1/128"),
-)
-
-_HTTP_LOOPBACK_MSG = "url must be https unless it is loopback"
+_HTTPS_REQUIRED_MSG = "url must be https"
+_ENDPOINT_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+_CERT_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def is_timeout_error(exc):
@@ -166,23 +159,10 @@ def _resolve_with_deadline(host, port, deadline):
     return result[0]
 
 
-def _is_loopback_ip(addr):
-    """True when addr is a loopback IP address (127.0.0.0/8 or ::1)."""
-    try:
-        ip = ipaddress.ip_address(addr.split("%", 1)[0]) if isinstance(addr, str) else addr
-    except ValueError:
-        return False
-    if getattr(ip, "ipv4_mapped", None) is not None:
-        ip = ip.ipv4_mapped
-    return any(ip.version == net.version and ip in net for net in _LOOPBACK_NETS)
-
-
-def _connect_with_deadline(host, port, deadline, source_address=None, require_loopback=False):
+def _connect_with_deadline(host, port, deadline, source_address=None):
     infos = _resolve_with_deadline(host, port, deadline)
     if not infos:
-        raise EndpointRefused(_HTTP_LOOPBACK_MSG) if require_loopback else OSError("no address")
-    if require_loopback and not all(_is_loopback_ip(info[4][0]) for info in infos):
-        raise EndpointRefused(_HTTP_LOOPBACK_MSG)
+        raise OSError("no address")
     last_err = None
     for af, socktype, proto, _canonname, sockaddr in infos:
         rem = _remaining(deadline)
@@ -193,8 +173,6 @@ def _connect_with_deadline(host, port, deadline, source_address=None, require_lo
             if source_address:
                 sock.bind(source_address)
             sock.connect(sockaddr)
-            if require_loopback and not _is_loopback_ip(sock.getpeername()[0]):
-                raise EndpointRefused(_HTTP_LOOPBACK_MSG)
             try:
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             except OSError:
@@ -218,7 +196,7 @@ def _connect_with_deadline(host, port, deadline, source_address=None, require_lo
                 raise TimeoutError("timed out")
     if last_err is not None:
         raise last_err
-    raise EndpointRefused(_HTTP_LOOPBACK_MSG) if require_loopback else OSError("connect failed")
+    raise OSError("connect failed")
 
 
 class _DeadlineRawIO(io.RawIOBase):
@@ -290,59 +268,13 @@ def _bind_deadline(conn, timeout, deadline):
     conn.response_class = lambda sock, *a, **kw: _DeadlineHTTPResponse(sock, dl, *a, **kw)
 
 
-class _LoopbackHTTPConnection(http.client.HTTPConnection):
-    """Plain HTTP connection restricted to loopback IP addresses with a total deadline.
-
-    Resolves the host once, requires every returned IP to be loopback,
-    connects directly to that verified sockaddr (eliminating DNS-rebinding
-    TOCTOU), and checks getpeername() before returning so Basic-auth
-    credentials are never written to a non-loopback peer.
-    """
-
-    def __init__(self, host, port=None, timeout=socket._GLOBAL_DEFAULT_TIMEOUT,
-                 source_address=None, blocksize=8192, *, deadline=None, tx_state=None):
-        super().__init__(
-            host, port, timeout=timeout, source_address=source_address,
-            blocksize=blocksize,
-        )
-        self._tx_state = tx_state
-        _bind_deadline(self, timeout, deadline)
-
-    def connect(self):
-        if self._tunnel_host:
-            raise EndpointRefused("http proxy tunnel is not allowed")
-        if self._tx_state is not None and not self._tx_state["sent"]:
-            self._tx_state["connecting"] = True
-        self.sock = _connect_with_deadline(
-            self.host,
-            self.port,
-            self._deadline,
-            source_address=self.source_address,
-            require_loopback=True,
-        )
-        if self._tx_state is not None:
-            self._tx_state["connecting"] = False
-
-    def send(self, data):
-        if self.sock is None:
-            if self.auto_open:
-                self.connect()
-            else:
-                raise http.client.NotConnected()
-        self.sock.settimeout(_remaining(self._deadline))
-        if self._tx_state is not None:
-            self._tx_state["connecting"] = False
-            self._tx_state["sent"] = True
-        super().send(data)
-
-
 class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
-    """HTTPS connection preserving default TLS verification with a total deadline
-    across DNS resolution, TCP connect, TLS handshake, headers, and body."""
+    """HTTPS connection preserving default TLS verification, leaf-certificate
+    pinning, and a single monotonic deadline across DNS, TCP, TLS, headers, and body."""
 
     def __init__(self, host, port=None, *, timeout=socket._GLOBAL_DEFAULT_TIMEOUT,
                  source_address=None, context=None, blocksize=8192, deadline=None,
-                 tx_state=None):
+                 tx_state=None, cert_state=None):
         if context is None:
             context = ssl.create_default_context()
         super().__init__(
@@ -350,6 +282,7 @@ class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
             context=context, blocksize=blocksize,
         )
         self._tx_state = tx_state
+        self._cert_state = cert_state
         _bind_deadline(self, timeout, deadline)
 
     def connect(self):
@@ -362,7 +295,6 @@ class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
             self.port,
             self._deadline,
             source_address=self.source_address,
-            require_loopback=False,
         )
         ssock = None
         try:
@@ -385,6 +317,22 @@ class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
                     _, w, _ = select.select([], [ssock], [], rem)
                     if not w:
                         raise TimeoutError("timed out")
+            # Bind to the verified peer leaf certificate BEFORE returning from
+            # connect() so Basic-auth credentials and JSON-RPC commands are never
+            # sent to a tunnel or endpoint whose identity changed.
+            der = ssock.getpeercert(binary_form=True)
+            if not der:
+                raise EndpointRefused("missing server certificate")
+            cert_fp = hashlib.sha256(der).hexdigest()
+            if self._cert_state is not None:
+                actual_eid = endpoint_id(
+                    self._cert_state["which"], self._cert_state["base"], cert_fp
+                )
+                expected = self._cert_state.get("expected_endpoint_id")
+                if expected is not None and actual_eid != expected:
+                    raise EndpointRefused("endpoint changed")
+                self._cert_state["cert_sha256"] = cert_fp
+                self._cert_state["endpoint_id"] = actual_eid
             ssock.settimeout(_remaining(self._deadline))
             self.sock = ssock
             if self._tx_state is not None:
@@ -415,20 +363,11 @@ class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
         super().send(data)
 
 
-class _LoopbackHTTPHandler(urllib.request.HTTPHandler):
-    """Enforce the loopback-only boundary and deadline on every plain-HTTP connection."""
+class _RefuseHTTPHandler(urllib.request.HTTPHandler):
+    """Refuse all plain HTTP connections pre-network."""
 
     def http_open(self, req):
-        if req.has_proxy() or getattr(req, "_tunnel_host", None):
-            raise EndpointRefused("proxy is not allowed")
-        dl = getattr(req, "_deadline", None)
-        tx = getattr(req, "_tx_state", None)
-        return self.do_open(
-            lambda host, **kw: _LoopbackHTTPConnection(
-                host, deadline=dl, tx_state=tx, **kw
-            ),
-            req,
-        )
+        raise EndpointRefused(_HTTPS_REQUIRED_MSG)
 
 
 class _DeadlineHTTPSHandler(urllib.request.HTTPSHandler):
@@ -443,10 +382,11 @@ class _DeadlineHTTPSHandler(urllib.request.HTTPSHandler):
             raise EndpointRefused("proxy is not allowed")
         dl = getattr(req, "_deadline", None)
         tx = getattr(req, "_tx_state", None)
+        cs = getattr(req, "_cert_state", None)
         ctx = self._explicit_context
         return self.do_open(
             lambda host, **kw: _DeadlineHTTPSConnection(
-                host, context=ctx, deadline=dl, tx_state=tx, **kw
+                host, context=ctx, deadline=dl, tx_state=tx, cert_state=cs, **kw
             ),
             req,
         )
@@ -463,7 +403,7 @@ class _NoRedirects(urllib.request.HTTPRedirectHandler):
 
 _OPENER = urllib.request.build_opener(
     urllib.request.ProxyHandler({}),
-    _LoopbackHTTPHandler,
+    _RefuseHTTPHandler,
     _DeadlineHTTPSHandler,
     _NoRedirects,
 )
@@ -472,15 +412,13 @@ _OPENER = urllib.request.build_opener(
 def _validate_url(which, url):
     if not isinstance(url, str) or not url or _URL_BAD_CHARS_RE.search(url):
         raise EndpointRefused(
-            "public_url must be https" if which == "public" else _HTTP_LOOPBACK_MSG
+            "public_url must be https" if which == "public" else _HTTPS_REQUIRED_MSG
         )
     parts = urllib.parse.urlsplit(url)
-    if parts.scheme not in ("http", "https") or not parts.hostname:
+    if parts.scheme != "https" or not parts.hostname:
         raise EndpointRefused(
-            "public_url must be https" if which == "public" else _HTTP_LOOPBACK_MSG
+            "public_url must be https" if which == "public" else _HTTPS_REQUIRED_MSG
         )
-    if which == "public" and parts.scheme != "https":
-        raise EndpointRefused("public_url must be https")
     if parts.username is not None or parts.password is not None or "@" in parts.netloc:
         raise EndpointRefused("invalid url")
     if parts.query or parts.fragment or "?" in url or "#" in url:
@@ -491,13 +429,6 @@ def _validate_url(which, url):
         raise EndpointRefused("invalid url")
     if port is not None and not (1 <= port <= 65535):
         raise EndpointRefused("invalid url")
-    if parts.scheme == "http":
-        try:
-            ip = ipaddress.ip_address(parts.hostname.split("%", 1)[0])
-        except ValueError:
-            ip = None
-        if ip is not None and not _is_loopback_ip(ip):
-            raise EndpointRefused(_HTTP_LOOPBACK_MSG)
 
 
 def load_config():
@@ -722,16 +653,30 @@ def _read_bounded_body(resp, deadline):
     return b"".join(chunks)
 
 
-def _post(which, base, cfg, method, params, timeout, deadline=None, tx_state=None):
+def _post(
+    which,
+    base,
+    cfg,
+    method,
+    params,
+    timeout,
+    deadline=None,
+    tx_state=None,
+    expected_endpoint_id=None,
+    cert_info=None,
+):
     if not isinstance(base, str):
         raise EndpointRefused(
-            "public_url must be https" if which == "public" else _HTTP_LOOPBACK_MSG
+            "public_url must be https" if which == "public" else _HTTPS_REQUIRED_MSG
         )
-    # `public_url` must always be HTTPS. Plain HTTP is allowed only for `url`
-    # when the actual connected address is loopback (127.0.0.0/8 or ::1),
-    # enforced here for literal IPs and on the socket in _LoopbackHTTPConnection
-    # for hostnames, so unattended polling and LAN re-probes never send
-    # credentials over plain HTTP to another device on an overlapping network.
+    if expected_endpoint_id is not None and (
+        not isinstance(expected_endpoint_id, str)
+        or not _ENDPOINT_ID_RE.fullmatch(expected_endpoint_id)
+    ):
+        raise EndpointRefused("invalid endpoint")
+    # Every endpoint (`url` and `public_url`, including local or tunneled hosts)
+    # must use verified `https://` and match the peer leaf certificate identity
+    # before Basic-auth credentials or JSON-RPC commands are written.
     _validate_url(which, base)
     url = base.rstrip("/") + "/jsonrpc"
     _validate_url(which, url)
@@ -763,12 +708,27 @@ def _post(which, base, cfg, method, params, timeout, deadline=None, tx_state=Non
 
     req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=headers)
     req._deadline = req_deadline
+    cert_state = {
+        "which": which,
+        "base": base,
+        "expected_endpoint_id": expected_endpoint_id,
+        "cert_sha256": None,
+        "endpoint_id": None,
+    }
+    req._cert_state = cert_state
     if tx_state is not None:
         req._tx_state = tx_state
     try:
         with _OPENER.open(req, timeout=rem) as r:
             if r.geturl() != url:
                 raise EndpointRefused("redirected")
+            if not cert_state.get("cert_sha256") or not cert_state.get("endpoint_id"):
+                raise EndpointRefused("missing server certificate")
+            if expected_endpoint_id is not None and cert_state["endpoint_id"] != expected_endpoint_id:
+                raise EndpointRefused("endpoint changed")
+            if cert_info is not None:
+                cert_info["cert_sha256"] = cert_state["cert_sha256"]
+                cert_info["endpoint_id"] = cert_state["endpoint_id"]
             raw = _read_bounded_body(r, req_deadline)
             try:
                 parsed = json.loads(raw)
@@ -800,10 +760,12 @@ def _post(which, base, cfg, method, params, timeout, deadline=None, tx_state=Non
         raise
 
 
-def endpoint_id(which, base):
-    """Stable non-secret identifier for a configured (endpoint, url) pair."""
+def endpoint_id(which, base, cert_sha256):
+    """Stable non-secret identifier binding (endpoint, url, peer cert SHA-256)."""
+    if not isinstance(cert_sha256, str) or not _CERT_SHA256_RE.fullmatch(cert_sha256):
+        raise EndpointRefused("missing server certificate")
     norm = base.rstrip("/") if isinstance(base, str) else ""
-    return hashlib.sha256(("%s\0%s" % (which, norm)).encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha256(("%s\0%s\0%s" % (which, norm, cert_sha256)).encode("utf-8")).hexdigest()[:32]
 
 
 def _endpoint_order(cfg, timeout=None):
@@ -840,14 +802,15 @@ def _endpoint_order(cfg, timeout=None):
 
 
 def poll(cfg, deadline=None):
-    """Fetch a consistent (status, groups, endpoint, base) snapshot from one endpoint.
+    """Fetch a consistent (status, groups, endpoint, base, endpoint_id) snapshot
+    from one verified TLS endpoint and peer certificate.
 
     Both `status` and (when busy) `listgroups` are fetched from the same
-    endpoint in a single non-recursive pass over the unique configured
-    endpoints. If `listgroups` fails with a transport or HTTP error on the
-    first endpoint, its `status` is discarded and the fallback endpoint is
-    queried fresh for both `status` and (if busy) `listgroups`, so the returned
-    state and endpoint label never mix two instances.
+    endpoint AND bound to the same peer leaf-certificate SHA-256 (`endpoint_id`).
+    If `status` fails with a transport or HTTP error on the first endpoint, the
+    fallback endpoint is queried fresh. If the peer certificate changes between
+    `status` and `listgroups`, `EndpointRefused("endpoint changed")` aborts before
+    sending credentials or mixing state.
     """
     global _LAST_ENDPOINT
     order, state, sticky_public = _endpoint_order(cfg)
@@ -865,9 +828,16 @@ def poll(cfg, deadline=None):
             status_tmo = tmo
 
         try:
-            status = _post(which, base, cfg, "status", None, status_tmo, deadline=deadline)
+            cert_info = {}
+            status = _post(
+                which, base, cfg, "status", None, status_tmo,
+                deadline=deadline, cert_info=cert_info,
+            )
             if not isinstance(status, dict):
                 raise EndpointRefused("invalid response")
+            eid = cert_info.get("endpoint_id")
+            if not isinstance(eid, str) or not _ENDPOINT_ID_RE.fullmatch(eid):
+                raise EndpointRefused("missing server certificate")
 
             # Only fetch the queue when there is one. An idle NZBGet is the
             # common case and does not need a second round trip to confirm it
@@ -885,7 +855,10 @@ def poll(cfg, deadline=None):
                     groups_tmo = min(tmo, rem2)
                 else:
                     groups_tmo = tmo
-                groups = _post(which, base, cfg, "listgroups", None, groups_tmo, deadline=deadline)
+                groups = _post(
+                    which, base, cfg, "listgroups", None, groups_tmo,
+                    deadline=deadline, expected_endpoint_id=eid,
+                )
                 if not isinstance(groups, list):
                     raise EndpointRefused("invalid response")
             else:
@@ -894,7 +867,7 @@ def poll(cfg, deadline=None):
             _LAST_ENDPOINT = which
             if which != state.get("which") or (which == "public" and not sticky_public):
                 _save_json(ENDPOINT_FILE, {"which": which, "since": time.time()})
-            return status, groups, which, base
+            return status, groups, which, base, eid
         except (AuthError, EndpointRefused, RpcError, ValueError):
             raise  # auth, policy, invalid payload, config, or JSON-RPC error; never fail over
         except Exception as e:
@@ -924,11 +897,12 @@ def rpc(
     is cached on disk as an optimisation, never required for termination.
 
     When `endpoint` ("lan" or "public") is specified, the call is strictly
-    pinned to that configured endpoint (and verified against
-    `expected_endpoint_id` when supplied): endpoint selection state is ignored,
+    pinned to that configured endpoint AND requires `expected_endpoint_id`
+    (verified against the TLS leaf certificate SHA-256 inside connect() before
+    any HTTP bytes or credentials are sent): endpoint selection state is ignored,
     failover is disabled even for pre-send failures, and `endpoint.json` is not
     modified. This ensures UI actions always target the exact configured
-    instance the user saw.
+    instance and server certificate the user saw.
 
     Otherwise, by default (`idempotent=False`), failover is permitted only when
     an attempt is proven to have failed during DNS/TCP/TLS connect before any
@@ -941,11 +915,14 @@ def rpc(
     if pinned:
         if endpoint not in ("lan", "public"):
             raise EndpointRefused("invalid endpoint")
+        if (
+            not isinstance(expected_endpoint_id, str)
+            or not _ENDPOINT_ID_RE.fullmatch(expected_endpoint_id)
+        ):
+            raise EndpointRefused("invalid endpoint")
         base = (cfg.get("url") if endpoint == "lan" else cfg.get("public_url")) or None
         if not base:
             raise EndpointRefused("endpoint not configured")
-        if expected_endpoint_id is not None and endpoint_id(endpoint, base) != expected_endpoint_id:
-            raise EndpointRefused("endpoint changed")
         tmo = timeout if timeout is not None else (LAN_TIMEOUT if endpoint == "lan" else PUBLIC_TIMEOUT)
         order = [(endpoint, base, tmo)]
         state = {}
@@ -971,6 +948,7 @@ def rpc(
             result = _post(
                 which, base, cfg, method, params, attempt_tmo,
                 deadline=deadline, tx_state=tx_state,
+                expected_endpoint_id=expected_endpoint_id if pinned else None,
             )
             _LAST_ENDPOINT = which
             if not pinned and (which != state.get("which") or (which == "public" and not sticky_public)):

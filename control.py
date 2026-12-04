@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Pause, resume, or speed-limit NZBGet.
 
-    control.py pause [--endpoint <lan|public>] [--endpoint-id <id>]
-    control.py resume [--endpoint <lan|public>] [--endpoint-id <id>]
-    control.py limit <kbps> [--endpoint <lan|public>] [--endpoint-id <id>]
+    control.py pause [--endpoint <lan|public> --endpoint-id <id>]
+    control.py resume [--endpoint <lan|public> --endpoint-id <id>]
+    control.py limit <kbps> [--endpoint <lan|public> --endpoint-id <id>]
 """
 
 import json
@@ -17,9 +17,9 @@ import urllib.error
 import nzbget
 
 _LIMIT_RE = re.compile(r"-?[0-9]{1,10}")
-_ENDPOINT_ID_RE = re.compile(r"[0-9a-f]{16}")
+_ENDPOINT_ID_RE = re.compile(r"[0-9a-f]{32}")
 _MAX_LIMIT_KBPS = 1_000_000_000
-_USAGE = "usage: control.py <pause|resume|limit <kbps>> [--endpoint <lan|public>] [--endpoint-id <id>]"
+_USAGE = "usage: control.py <pause|resume|limit <kbps>> [--endpoint <lan|public> --endpoint-id <id>]"
 _EMITTED = False
 
 
@@ -85,7 +85,7 @@ def _parse_args(args):
         else:
             out(False, error=_USAGE)
 
-    if endpoint_id is not None and endpoint is None:
+    if (endpoint is None) != (endpoint_id is None):
         out(False, error=_USAGE)
 
     return action, kbps, endpoint, endpoint_id

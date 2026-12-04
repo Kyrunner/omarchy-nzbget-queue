@@ -61,7 +61,7 @@ def main():
 
     deadline = time.monotonic() + nzbget.POLL_TOTAL_TIMEOUT
     try:
-        status, groups, endpoint, endpoint_base = nzbget.poll(cfg, deadline=deadline)
+        status, groups, endpoint, _endpoint_base, eid = nzbget.poll(cfg, deadline=deadline)
     except nzbget.AuthError:
         die("auth failed")
     except nzbget.RpcError as e:
@@ -77,7 +77,7 @@ def main():
     # Surfaced so the popup can say where it is talking and so control actions
     # target the exact configured endpoint the user saw.
     out["endpoint"] = endpoint
-    out["endpoint_id"] = nzbget.endpoint_id(endpoint, endpoint_base)
+    out["endpoint_id"] = eid
     out["has_public"] = HAS_PUBLIC
     _emit(out)
 

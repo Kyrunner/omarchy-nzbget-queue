@@ -13,7 +13,7 @@ WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 export XDG_STATE_HOME="$WORK/state"   # keep the endpoint memory out of the real one
 
-DEAD="http://127.0.0.1:1"
+DEAD="https://127.0.0.1:1"
 pass=0
 fail=0
 

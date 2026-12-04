@@ -7,6 +7,7 @@
 import http.server
 import json
 import os
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -222,17 +223,38 @@ def test_end_to_end_poll_caps_bounded_http_fanout():
         def log_message(self, *args):
             pass
 
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    port = srv.server_address[1]
-    t = threading.Thread(target=srv.serve_forever, daemon=True)
-    t.start()
+    with tempfile.TemporaryDirectory() as work:
+        cert = os.path.join(work, "cert.pem")
+        key = os.path.join(work, "key.pem")
+        subprocess.run(
+            [
+                "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                "-days", "1", "-subj", "/CN=127.0.0.1",
+                "-addext", "subjectAltName=IP:127.0.0.1",
+                "-keyout", key, "-out", cert,
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(cert, key)
+        srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
 
-    try:
-        with tempfile.TemporaryDirectory() as work:
+        try:
             cfg_path = os.path.join(work, "config.json")
             with open(cfg_path, "w") as f:
-                json.dump({"url": "http://127.0.0.1:%d" % port, "user": "u", "password": "p"}, f)
-            env = dict(os.environ, OMARCHY_NZBGET_CONFIG=cfg_path, XDG_STATE_HOME=os.path.join(work, "state"))
+                json.dump({"url": "https://127.0.0.1:%d" % port, "user": "u", "password": "p"}, f)
+            env = dict(
+                os.environ,
+                OMARCHY_NZBGET_CONFIG=cfg_path,
+                XDG_STATE_HOME=os.path.join(work, "state"),
+                SSL_CERT_FILE=cert,
+            )
 
             proc = subprocess.run(
                 [os.path.join(PLUGIN, "backend.sh")],
@@ -265,9 +287,9 @@ def test_end_to_end_poll_caps_bounded_http_fanout():
             data2 = json.loads(proc2.stdout)
             assert data2["ok"] is False
             assert data2["error"] == "invalid response"
-    finally:
-        srv.shutdown()
-        srv.server_close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

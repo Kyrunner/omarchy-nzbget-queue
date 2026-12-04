@@ -168,12 +168,18 @@ home would pay the LAN timeout before falling back. After a fallback it sticks t
 the public endpoint for 10 minutes, then re-probes, so walking back in the front
 door restores the LAN path unaided. Failover runs as a single non-recursive pass
 trying at most one attempt per unique endpoint. Each poll fetches `status` and
-(when busy) `listgroups` from the same endpoint inside `nzbget.poll()`: if
-`listgroups` fails on the first endpoint, that `status` is discarded and the
-fallback endpoint is queried fresh for both calls, and the responding endpoint
-and its non-secret `endpoint_id` are returned directly so the displayed state
-and endpoint label always describe a single instance even if the state directory
-is unwritable.
+(when busy) `listgroups` from the same endpoint inside `nzbget.poll()`: `status`
+computes a 32-hex `endpoint_id` digest over `(endpoint, normalized URL, peer leaf
+TLS certificate SHA-256)` right after `do_handshake()`, and `listgroups` pins
+its connection to that `expected_endpoint_id` before any credentials are written
+so a tunnel swap between calls fails closed (`endpoint changed`) instead of
+combining two servers' state. If `listgroups` fails with a transport or HTTP error on the
+first endpoint, that `status` is discarded and the fallback endpoint is queried
+fresh for both calls; if the peer TLS certificate changes between `status` and
+`listgroups`, `EndpointRefused("endpoint changed")` fails closed immediately. The
+responding endpoint and its certificate-bound `endpoint_id` are returned directly
+so the displayed state and endpoint label always describe a single instance even
+if the state directory is unwritable.
 
 `AuthError`, `EndpointRefused`, and `RpcError` deliberately never trigger
 failover. Bad credentials, a refused URL policy, or a JSON-RPC error returned by
@@ -181,10 +187,10 @@ NZBGet are not transient endpoint problems, and failing them over to a public
 edge either hammers your own defences or hides a misconfigured endpoint.
 UI-triggered control actions (`pause`, `resume`, `limit`) pass `--endpoint` and
 `--endpoint-id` from the last successful poll to `backend.sh` / `control.py`,
-pinning `nzbget.rpc()` strictly to that configured `(endpoint, url)` pair with
-no endpoint re-selection, no `endpoint.json` mutation, and no failover (even
-pre-send), so a connection or config change can never redirect an action to a
-different configured instance than the one the user saw. Direct unpinned CLI
+pinning `nzbget.rpc()` strictly to that configured `(endpoint, url, peer cert
+SHA-256)` tuple with no endpoint re-selection, no `endpoint.json` mutation, and
+no failover (even pre-send), so a connection, tunnel destination, or config
+change fails closed before credentials or RPC bytes are sent. Direct unpinned CLI
 state-changing RPCs (`idempotent=False`, the default for `rpc()`) still fail
 closed once request transmission starts: failover is only permitted when DNS,
 TCP connect, or the TLS handshake fails before any HTTP request bytes are
@@ -202,9 +208,10 @@ catching `SIGTERM` to emit clean JSON), and `NzbgetService.qml` enforces 17s
 watchdogs plus `onExited` recovery so a stalled subprocess can never wedge the
 bar or lock control buttons.
 
-Non-loopback `url` endpoints require `https://` with TLS verification so the
-10-minute automatic LAN re-probe cannot leak credentials to another device on a
-foreign network with overlapping private addresses.
+All `url` and `public_url` endpoints (including loopback and tunneled setups)
+require verified `https://` with TLS verification so neither a 10-minute
+automatic LAN re-probe nor a redirected local tunnel can send credentials to a
+different server or over plain HTTP.
 
 ## Credentials
 

@@ -17,7 +17,7 @@ var MAX_BAR_TEXT_LEN = 48
 var MAX_ENDPOINT_LEN = 32
 var MAX_ERROR_LEN = 160
 var MAX_COUNT = 1000000000
-var ENDPOINT_ID_RE = /^[0-9a-f]{16}$/
+var ENDPOINT_ID_RE = /^[0-9a-f]{32}$/
 
 function clipText(value, maxLen) {
   if (typeof value !== "string" || maxLen <= 0) return ""
@@ -138,11 +138,9 @@ function parseActionPayload(rawText) {
 function buildActionArgs(args, endpoint, endpointId) {
   if (!Array.isArray(args) || args.length === 0) return null
   if (endpoint !== "lan" && endpoint !== "public") return null
+  if (typeof endpointId !== "string" || !ENDPOINT_ID_RE.test(endpointId)) return null
   var out = args.slice()
-  out.push("--endpoint", endpoint)
-  if (typeof endpointId === "string" && ENDPOINT_ID_RE.test(endpointId)) {
-    out.push("--endpoint-id", endpointId)
-  }
+  out.push("--endpoint", endpoint, "--endpoint-id", endpointId)
   return out
 }
 
