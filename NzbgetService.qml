@@ -22,6 +22,7 @@ Item {
   property string freeDiskText: ""
   property int limitKbps: 0
   property string endpoint: ""
+  property string endpointId: ""
   property bool hasPublic: false      // config offers a public address to fall back to
   property bool paused: false
   property int postJobs: 0
@@ -158,6 +159,7 @@ Item {
           svc.freeDiskText = parsed.freeDiskText
           svc.limitKbps = parsed.limitKbps
           svc.endpoint = parsed.endpoint
+          svc.endpointId = parsed.endpointId
           svc.paused = parsed.paused
           svc.postJobs = parsed.postJobs
           svc.items = parsed.items
@@ -208,13 +210,19 @@ Item {
 
   function run(args, label) {
     if (action.running || busyAction !== "") return
+    if (!svc.ok) return
+    var fullArgs = Bounds.buildActionArgs(args, svc.endpoint, svc.endpointId)
+    if (!fullArgs) {
+      svc.actionError = "endpoint unknown"
+      return
+    }
     actionExitTimer.stop()
     svc.actionSeq += 1
     svc.actionTimedOut = false
     svc.actionHandled = false
     busyAction = label
     actionError = ""
-    action.command = ["bash", pluginDir + "/backend.sh"].concat(args)
+    action.command = ["bash", pluginDir + "/backend.sh"].concat(fullArgs)
     actionWatchdog.restart()
     action.running = true
   }

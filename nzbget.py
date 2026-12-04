@@ -8,6 +8,7 @@ only be checked by eye on a machine that happens to be downloading something.
 """
 
 import base64
+import hashlib
 import http.client
 import io
 import ipaddress
@@ -799,21 +800,13 @@ def _post(which, base, cfg, method, params, timeout, deadline=None, tx_state=Non
         raise
 
 
-def rpc(cfg, method, params=None, timeout=None, deadline=None, *, idempotent=False):
-    """Call NZBGet, preferring the LAN address and falling back to the public one.
+def endpoint_id(which, base):
+    """Stable non-secret identifier for a configured (endpoint, url) pair."""
+    norm = base.rstrip("/") if isinstance(base, str) else ""
+    return hashlib.sha256(("%s\0%s" % (which, norm)).encode("utf-8")).hexdigest()[:16]
 
-    Tries at most one attempt per unique configured endpoint in a single
-    non-recursive pass, bounded by one monotonic deadline. The endpoint choice
-    is cached on disk as an optimisation, never required for termination.
 
-    By default (`idempotent=False`), failover is permitted only when an attempt
-    is proven to have failed during DNS/TCP/TLS connect before any HTTP request
-    bytes were written to the socket; once transmission begins, any transport,
-    timeout, or HTTP failure stops immediately so state-changing commands are
-    never replayed to the second address. Read-only callers (`status`,
-    `listgroups`) pass `idempotent=True`.
-    """
-    global _LAST_ENDPOINT
+def _endpoint_order(cfg, timeout=None):
     lan = cfg.get("url") or None
     public = cfg.get("public_url") or None
     state = _load_json(ENDPOINT_FILE, {})
@@ -843,8 +836,126 @@ def rpc(cfg, method, params=None, timeout=None, deadline=None, *, idempotent=Fal
         seen.add(key)
         order.append((which, base, tmo))
 
+    return order, state, sticky_public
+
+
+def poll(cfg, deadline=None):
+    """Fetch a consistent (status, groups, endpoint, base) snapshot from one endpoint.
+
+    Both `status` and (when busy) `listgroups` are fetched from the same
+    endpoint in a single non-recursive pass over the unique configured
+    endpoints. If `listgroups` fails with a transport or HTTP error on the
+    first endpoint, its `status` is discarded and the fallback endpoint is
+    queried fresh for both `status` and (if busy) `listgroups`, so the returned
+    state and endpoint label never mix two instances.
+    """
+    global _LAST_ENDPOINT
+    order, state, sticky_public = _endpoint_order(cfg)
     if not order:
         raise RuntimeError("no endpoint configured")
+
+    last = None
+    for which, base, tmo in order:
+        if deadline is not None:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise last if (last is not None and is_timeout_error(last)) else TimeoutError("timed out")
+            status_tmo = min(tmo, rem)
+        else:
+            status_tmo = tmo
+
+        try:
+            status = _post(which, base, cfg, "status", None, status_tmo, deadline=deadline)
+            if not isinstance(status, dict):
+                raise EndpointRefused("invalid response")
+
+            # Only fetch the queue when there is one. An idle NZBGet is the
+            # common case and does not need a second round trip to confirm it
+            # is empty.
+            busy = (
+                _safe_float(status.get("RemainingSizeMB")) > 0
+                or _safe_int(status.get("PostJobCount")) > 0
+                or _safe_int(status.get("UrlCount")) > 0
+            )
+            if busy:
+                if deadline is not None:
+                    rem2 = deadline - time.monotonic()
+                    if rem2 <= 0:
+                        raise TimeoutError("timed out")
+                    groups_tmo = min(tmo, rem2)
+                else:
+                    groups_tmo = tmo
+                groups = _post(which, base, cfg, "listgroups", None, groups_tmo, deadline=deadline)
+                if not isinstance(groups, list):
+                    raise EndpointRefused("invalid response")
+            else:
+                groups = []
+
+            _LAST_ENDPOINT = which
+            if which != state.get("which") or (which == "public" and not sticky_public):
+                _save_json(ENDPOINT_FILE, {"which": which, "since": time.time()})
+            return status, groups, which, base
+        except (AuthError, EndpointRefused, RpcError, ValueError):
+            raise  # auth, policy, invalid payload, config, or JSON-RPC error; never fail over
+        except Exception as e:
+            last = e
+
+    if sticky_public:
+        _save_json(ENDPOINT_FILE, {})
+
+    raise last or RuntimeError("no endpoint configured")
+
+
+def rpc(
+    cfg,
+    method,
+    params=None,
+    timeout=None,
+    deadline=None,
+    *,
+    idempotent=False,
+    endpoint=None,
+    expected_endpoint_id=None,
+):
+    """Call NZBGet, preferring the LAN address and falling back to the public one.
+
+    Tries at most one attempt per unique configured endpoint in a single
+    non-recursive pass, bounded by one monotonic deadline. The endpoint choice
+    is cached on disk as an optimisation, never required for termination.
+
+    When `endpoint` ("lan" or "public") is specified, the call is strictly
+    pinned to that configured endpoint (and verified against
+    `expected_endpoint_id` when supplied): endpoint selection state is ignored,
+    failover is disabled even for pre-send failures, and `endpoint.json` is not
+    modified. This ensures UI actions always target the exact configured
+    instance the user saw.
+
+    Otherwise, by default (`idempotent=False`), failover is permitted only when
+    an attempt is proven to have failed during DNS/TCP/TLS connect before any
+    HTTP request bytes were written to the socket; once transmission begins,
+    any transport, timeout, or HTTP failure stops immediately so state-changing
+    commands are never replayed to the second address.
+    """
+    global _LAST_ENDPOINT
+    pinned = endpoint is not None
+    if pinned:
+        if endpoint not in ("lan", "public"):
+            raise EndpointRefused("invalid endpoint")
+        base = (cfg.get("url") if endpoint == "lan" else cfg.get("public_url")) or None
+        if not base:
+            raise EndpointRefused("endpoint not configured")
+        if expected_endpoint_id is not None and endpoint_id(endpoint, base) != expected_endpoint_id:
+            raise EndpointRefused("endpoint changed")
+        tmo = timeout if timeout is not None else (LAN_TIMEOUT if endpoint == "lan" else PUBLIC_TIMEOUT)
+        order = [(endpoint, base, tmo)]
+        state = {}
+        sticky_public = False
+    else:
+        if expected_endpoint_id is not None:
+            raise EndpointRefused("invalid endpoint")
+        order, state, sticky_public = _endpoint_order(cfg, timeout=timeout)
+        if not order:
+            raise RuntimeError("no endpoint configured")
 
     last = None
     for which, base, tmo in order:
@@ -862,18 +973,20 @@ def rpc(cfg, method, params=None, timeout=None, deadline=None, *, idempotent=Fal
                 deadline=deadline, tx_state=tx_state,
             )
             _LAST_ENDPOINT = which
-            if which != state.get("which") or (which == "public" and not sticky_public):
+            if not pinned and (which != state.get("which") or (which == "public" and not sticky_public)):
                 _save_json(ENDPOINT_FILE, {"which": which, "since": time.time()})
             return result
         except (AuthError, EndpointRefused, RpcError, ValueError):
             raise  # auth, policy, config, or JSON-RPC error; never fail over
         except Exception as e:
-            if not idempotent:
-                # Fail closed for state-changing requests: only fail over when
+            if pinned or not idempotent:
+                # Fail closed for pinned or state-changing requests: pinned
+                # calls never fail over; unpinned writes only fail over when
                 # the failure happened during connect/DNS/TLS before any HTTP
                 # request bytes were written to the socket.
                 can_failover = (
-                    tx_state["connecting"]
+                    not pinned
+                    and tx_state["connecting"]
                     and not tx_state["sent"]
                     and not isinstance(e, urllib.error.HTTPError)
                 )

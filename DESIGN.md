@@ -167,21 +167,29 @@ The choice is persisted to `~/.local/state/omarchy-nzbget/endpoint.json` because
 home would pay the LAN timeout before falling back. After a fallback it sticks to
 the public endpoint for 10 minutes, then re-probes, so walking back in the front
 door restores the LAN path unaided. Failover runs as a single non-recursive pass
-trying at most one attempt per unique endpoint, with in-process endpoint memory
-so multi-RPC polls (`status` + `listgroups`) stay on the working endpoint and
-report it accurately even if the state directory is unwritable.
+trying at most one attempt per unique endpoint. Each poll fetches `status` and
+(when busy) `listgroups` from the same endpoint inside `nzbget.poll()`: if
+`listgroups` fails on the first endpoint, that `status` is discarded and the
+fallback endpoint is queried fresh for both calls, and the responding endpoint
+and its non-secret `endpoint_id` are returned directly so the displayed state
+and endpoint label always describe a single instance even if the state directory
+is unwritable.
 
 `AuthError`, `EndpointRefused`, and `RpcError` deliberately never trigger
 failover. Bad credentials, a refused URL policy, or a JSON-RPC error returned by
 NZBGet are not transient endpoint problems, and failing them over to a public
 edge either hammers your own defences or hides a misconfigured endpoint.
-State-changing RPCs (`idempotent=False`, the default for `rpc()`, used by
-`control.py` for `pause`, `resume`, and `limit`) also fail closed once request
-transmission starts: failover is only permitted when DNS, TCP connect, or the
-TLS handshake fails before any HTTP request bytes are written to the socket, so
-a server that executed a command and failed to answer can never cause a second
-write on the other configured address. Read-only polls (`status`, `listgroups`)
-opt into full failover via `idempotent=True`.
+UI-triggered control actions (`pause`, `resume`, `limit`) pass `--endpoint` and
+`--endpoint-id` from the last successful poll to `backend.sh` / `control.py`,
+pinning `nzbget.rpc()` strictly to that configured `(endpoint, url)` pair with
+no endpoint re-selection, no `endpoint.json` mutation, and no failover (even
+pre-send), so a connection or config change can never redirect an action to a
+different configured instance than the one the user saw. Direct unpinned CLI
+state-changing RPCs (`idempotent=False`, the default for `rpc()`) still fail
+closed once request transmission starts: failover is only permitted when DNS,
+TCP connect, or the TLS handshake fails before any HTTP request bytes are
+written to the socket, so a server that executed a command and failed to answer
+can never cause a second write on the other configured address.
 Control commands (`pause`, `resume`, `limit`) require a strict boolean `true`
 result (`false` reports `command rejected`, any other value reports
 `invalid response`), and `listgroups` requires a JSON list.

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Pause, resume, or speed-limit NZBGet.
 
-    control.py pause
-    control.py resume
-    control.py limit <kbps>     # 0 = unlimited
+    control.py pause [--endpoint <lan|public>] [--endpoint-id <id>]
+    control.py resume [--endpoint <lan|public>] [--endpoint-id <id>]
+    control.py limit <kbps> [--endpoint <lan|public>] [--endpoint-id <id>]
 """
 
 import json
@@ -17,7 +17,9 @@ import urllib.error
 import nzbget
 
 _LIMIT_RE = re.compile(r"-?[0-9]{1,10}")
+_ENDPOINT_ID_RE = re.compile(r"[0-9a-f]{16}")
 _MAX_LIMIT_KBPS = 1_000_000_000
+_USAGE = "usage: control.py <pause|resume|limit <kbps>> [--endpoint <lan|public>] [--endpoint-id <id>]"
 _EMITTED = False
 
 
@@ -41,25 +43,57 @@ def _on_sigterm(_signum, _frame):
     os._exit(1)
 
 
-def main():
-    signal.signal(signal.SIGTERM, _on_sigterm)
-    args = sys.argv[1:]
+def _parse_args(args):
     if not args or args[0] not in ("pause", "resume", "limit"):
-        out(False, error="usage: control.py <pause|resume|limit <kbps>>")
+        out(False, error=_USAGE)
     action = args[0]
 
     kbps = None
     if action in ("pause", "resume"):
-        if len(args) != 1:
-            out(False, error="usage: control.py <pause|resume|limit <kbps>>")
+        rest = args[1:]
     else:
-        if len(args) != 2 or not _LIMIT_RE.fullmatch(args[1]):
+        if len(args) < 2 or not _LIMIT_RE.fullmatch(args[1]):
             out(False, error="limit needs a whole number of KB/s (0 = unlimited)")
         kbps = int(args[1])
         if kbps < 0:
             out(False, error="limit cannot be negative")
         if kbps > _MAX_LIMIT_KBPS:
             out(False, error="limit too large")
+        rest = args[2:]
+
+    endpoint = None
+    endpoint_id = None
+    i = 0
+    while i < len(rest):
+        opt = rest[i]
+        if opt == "--endpoint":
+            if endpoint is not None or i + 1 >= len(rest):
+                out(False, error=_USAGE)
+            val = rest[i + 1]
+            if val not in ("lan", "public"):
+                out(False, error="invalid endpoint")
+            endpoint = val
+            i += 2
+        elif opt == "--endpoint-id":
+            if endpoint_id is not None or i + 1 >= len(rest):
+                out(False, error=_USAGE)
+            val = rest[i + 1]
+            if not _ENDPOINT_ID_RE.fullmatch(val):
+                out(False, error="invalid endpoint")
+            endpoint_id = val
+            i += 2
+        else:
+            out(False, error=_USAGE)
+
+    if endpoint_id is not None and endpoint is None:
+        out(False, error=_USAGE)
+
+    return action, kbps, endpoint, endpoint_id
+
+
+def main():
+    signal.signal(signal.SIGTERM, _on_sigterm)
+    action, kbps, endpoint, endpoint_id = _parse_args(sys.argv[1:])
 
     try:
         cfg = nzbget.load_config()
@@ -71,11 +105,20 @@ def main():
     deadline = time.monotonic() + nzbget.CONTROL_TOTAL_TIMEOUT
     try:
         if action == "pause":
-            res = nzbget.rpc(cfg, "pausedownload", deadline=deadline, idempotent=False)
+            res = nzbget.rpc(
+                cfg, "pausedownload", deadline=deadline, idempotent=False,
+                endpoint=endpoint, expected_endpoint_id=endpoint_id,
+            )
         elif action == "resume":
-            res = nzbget.rpc(cfg, "resumedownload", deadline=deadline, idempotent=False)
+            res = nzbget.rpc(
+                cfg, "resumedownload", deadline=deadline, idempotent=False,
+                endpoint=endpoint, expected_endpoint_id=endpoint_id,
+            )
         else:
-            res = nzbget.rpc(cfg, "rate", [kbps], deadline=deadline, idempotent=False)
+            res = nzbget.rpc(
+                cfg, "rate", [kbps], deadline=deadline, idempotent=False,
+                endpoint=endpoint, expected_endpoint_id=endpoint_id,
+            )
     except nzbget.AuthError:
         out(False, error="auth failed")
     except nzbget.RpcError as e:
@@ -94,7 +137,12 @@ def main():
     if res is not True:
         out(False, error="invalid response")
 
-    out(True, action=action, **({"kbps": kbps} if kbps is not None else {}))
+    extra = {}
+    if kbps is not None:
+        extra["kbps"] = kbps
+    if endpoint is not None:
+        extra["endpoint"] = endpoint
+    out(True, action=action, **extra)
 
 
 if __name__ == "__main__":

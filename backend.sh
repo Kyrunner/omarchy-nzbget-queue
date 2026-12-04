@@ -6,9 +6,9 @@
 # only be checked by eye on the owner's screen.
 #
 #   backend.sh                    poll; print rate, queue and disk
-#   backend.sh pause              pause downloading
-#   backend.sh resume             resume downloading
-#   backend.sh limit <kbps>       speed limit in KB/s, 0 = unlimited
+#   backend.sh pause [--endpoint <lan|public>] [--endpoint-id <id>]
+#   backend.sh resume [--endpoint <lan|public>] [--endpoint-id <id>]
+#   backend.sh limit <kbps> [--endpoint <lan|public>] [--endpoint-id <id>]
 #
 #   {"ok":true,"bar_text":"↓ 12.4 MB/s","count":3,"items":[{...}]}
 #   {"ok":false,"error":"not configured","items":[],"count":0}   and a non-zero exit
@@ -55,12 +55,13 @@ case "$cmd" in
     run_py "$DIR/poll.py"
     ;;
   pause|resume)
-    [ $# -eq 1 ] || { printf '{"ok":false,"error":"usage: %s"}\n' "$cmd"; exit 1; }
-    run_py "$DIR/control.py" "$cmd"
+    shift
+    run_py "$DIR/control.py" "$cmd" "$@"
     ;;
   limit)
-    [ $# -eq 2 ] || { printf '{"ok":false,"error":"usage: limit <kbps>"}\n'; exit 1; }
-    run_py "$DIR/control.py" limit "$2"
+    [ $# -ge 2 ] || { printf '{"ok":false,"error":"usage: limit <kbps>"}\n'; exit 1; }
+    shift
+    run_py "$DIR/control.py" limit "$@"
     ;;
   *)
     printf '{"ok":false,"error":"unknown command","items":[],"count":0,"truncated_count":0,"bar_text":""}\n'

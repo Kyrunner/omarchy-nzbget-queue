@@ -63,7 +63,7 @@ Panel {
       onCloseRequested: root.close()
       onTextKey: function(t) {
         if (t === "r" || t === "R") { if (root.svc) root.svc.refresh() }
-        if (t === " " && root.svc) {
+        if (t === " " && root.svc && root.svc.ok) {
           if (root.svc.paused) root.svc.resume(); else root.svc.pause()
         }
       }

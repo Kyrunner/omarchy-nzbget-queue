@@ -17,6 +17,7 @@ var MAX_BAR_TEXT_LEN = 48
 var MAX_ENDPOINT_LEN = 32
 var MAX_ERROR_LEN = 160
 var MAX_COUNT = 1000000000
+var ENDPOINT_ID_RE = /^[0-9a-f]{16}$/
 
 function clipText(value, maxLen) {
   if (typeof value !== "string" || maxLen <= 0) return ""
@@ -108,6 +109,8 @@ function parsePollPayload(rawText) {
     freeDiskText: clipText(d.free_disk_text, MAX_METRIC_LEN),
     limitKbps: clampInt(d.limit_kbps, 0, MAX_COUNT, 0),
     endpoint: clipText(d.endpoint, MAX_ENDPOINT_LEN),
+    endpointId: typeof d.endpoint_id === "string" && ENDPOINT_ID_RE.test(d.endpoint_id)
+                ? d.endpoint_id : "",
     paused: !!d.paused,
     postJobs: clampInt(d.post_jobs, 0, MAX_COUNT, 0),
     items: bounded.items,
@@ -132,6 +135,17 @@ function parseActionPayload(rawText) {
   return { ok: false, error: "failed" }
 }
 
+function buildActionArgs(args, endpoint, endpointId) {
+  if (!Array.isArray(args) || args.length === 0) return null
+  if (endpoint !== "lan" && endpoint !== "public") return null
+  var out = args.slice()
+  out.push("--endpoint", endpoint)
+  if (typeof endpointId === "string" && ENDPOINT_ID_RE.test(endpointId)) {
+    out.push("--endpoint-id", endpointId)
+  }
+  return out
+}
+
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     MAX_PAYLOAD_CHARS: MAX_PAYLOAD_CHARS,
@@ -148,6 +162,7 @@ if (typeof module !== "undefined" && module.exports) {
     sanitizeItem: sanitizeItem,
     sanitizeItems: sanitizeItems,
     parsePollPayload: parsePollPayload,
-    parseActionPayload: parseActionPayload
+    parseActionPayload: parseActionPayload,
+    buildActionArgs: buildActionArgs
   }
 }

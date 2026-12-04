@@ -61,20 +61,7 @@ def main():
 
     deadline = time.monotonic() + nzbget.POLL_TOTAL_TIMEOUT
     try:
-        status = nzbget.rpc(cfg, "status", deadline=deadline, idempotent=True)
-        if not isinstance(status, dict):
-            die("invalid response")
-        # Only fetch the queue when there is one. An idle NZBGet is the common
-        # case and does not need a second round trip to confirm it is empty.
-        busy = (nzbget._safe_float(status.get("RemainingSizeMB")) > 0
-                or nzbget._safe_int(status.get("PostJobCount")) > 0
-                or nzbget._safe_int(status.get("UrlCount")) > 0)
-        if busy:
-            groups = nzbget.rpc(cfg, "listgroups", deadline=deadline, idempotent=True)
-            if not isinstance(groups, list):
-                die("invalid response")
-        else:
-            groups = []
+        status, groups, endpoint, endpoint_base = nzbget.poll(cfg, deadline=deadline)
     except nzbget.AuthError:
         die("auth failed")
     except nzbget.RpcError as e:
@@ -87,9 +74,10 @@ def main():
         die("timed out" if nzbget.is_timeout_error(e) else "unreachable")
 
     out = nzbget.build(status, groups)
-    # Surfaced so the popup can say where it is talking: on the public path the
-    # poll is slower, and that is worth stating rather than leaving as a mystery.
-    out["endpoint"] = nzbget.current_endpoint()
+    # Surfaced so the popup can say where it is talking and so control actions
+    # target the exact configured endpoint the user saw.
+    out["endpoint"] = endpoint
+    out["endpoint_id"] = nzbget.endpoint_id(endpoint, endpoint_base)
     out["has_public"] = HAS_PUBLIC
     _emit(out)
 

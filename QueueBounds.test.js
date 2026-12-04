@@ -91,6 +91,7 @@ const preCapped = B.parsePollPayload(JSON.stringify({
   free_disk_text: "100.0 GB",
   limit_kbps: 5120,
   endpoint: "lan",
+  endpoint_id: "0123456789abcdef",
   paused: false,
   post_jobs: 0,
   count: 120,
@@ -98,9 +99,45 @@ const preCapped = B.parsePollPayload(JSON.stringify({
   items: many.slice(0, B.MAX_ITEMS)
 }))
 assert.equal(preCapped.ok, true)
+assert.equal(preCapped.endpoint, "lan")
+assert.equal(preCapped.endpointId, "0123456789abcdef")
 assert.equal(preCapped.items.length, B.MAX_ITEMS)
 assert.equal(preCapped.totalCount, 120)
 assert.equal(preCapped.truncatedCount, 70)
+
+// Malformed endpoint_id values are ignored cleanly.
+for (const badId of ["", "short", "0123456789ABCDEF", "zzzzzzzzzzzzzzzz", 123, null]) {
+  const parsedBadId = B.parsePollPayload(JSON.stringify({
+    ok: true,
+    endpoint: "public",
+    endpoint_id: badId,
+    items: []
+  }))
+  assert.equal(parsedBadId.ok, true)
+  assert.equal(parsedBadId.endpointId, "")
+}
+
+// buildActionArgs always pins actions to a valid displayed endpoint (and id when present).
+assert.deepEqual(
+  B.buildActionArgs(["pause"], "lan", "0123456789abcdef"),
+  ["pause", "--endpoint", "lan", "--endpoint-id", "0123456789abcdef"]
+)
+assert.deepEqual(
+  B.buildActionArgs(["limit", "5120"], "public", "fedcba9876543210"),
+  ["limit", "5120", "--endpoint", "public", "--endpoint-id", "fedcba9876543210"]
+)
+assert.deepEqual(
+  B.buildActionArgs(["resume"], "lan", ""),
+  ["resume", "--endpoint", "lan"]
+)
+assert.deepEqual(
+  B.buildActionArgs(["resume"], "public", "not-a-valid-id"),
+  ["resume", "--endpoint", "public"]
+)
+assert.equal(B.buildActionArgs(["pause"], "", "0123456789abcdef"), null)
+assert.equal(B.buildActionArgs(["pause"], "other", "0123456789abcdef"), null)
+assert.equal(B.buildActionArgs([], "lan", "0123456789abcdef"), null)
+assert.equal(B.buildActionArgs(null, "lan", "0123456789abcdef"), null)
 
 // Uncapped payload within MAX_PAYLOAD_CHARS fed directly into QML is still
 // capped at MAX_ITEMS and bounded per field.
@@ -184,6 +221,9 @@ const svcQml = fs.readFileSync(path.join(__dirname, "NzbgetService.qml"), "utf8"
 assert.ok(svcQml.includes('import "QueueBounds.js" as Bounds'))
 assert.ok(svcQml.includes("Bounds.parsePollPayload("))
 assert.ok(svcQml.includes("Bounds.parseActionPayload("))
+assert.ok(svcQml.includes("Bounds.buildActionArgs("))
+assert.ok(svcQml.includes("property string endpointId:"))
+assert.ok(svcQml.includes("if (!svc.ok) return"))
 assert.ok(svcQml.includes("decodeURIComponent("))
 assert.ok(svcQml.includes("id: pollWatchdog"))
 assert.ok(svcQml.includes("id: actionWatchdog"))
@@ -194,6 +234,7 @@ const panelQml = fs.readFileSync(path.join(__dirname, "Panel.qml"), "utf8")
 assert.ok(panelQml.includes('import "QueueBounds.js" as Bounds'))
 assert.ok(panelQml.includes("Bounds.sanitizeItems("))
 assert.ok(panelQml.includes("model: root.visibleItems"))
+assert.ok(panelQml.includes("root.svc && root.svc.ok"))
 assert.ok(panelQml.includes("maximumLineCount: 1"))
 assert.ok(panelQml.includes("maximumLineCount: 2"))
 

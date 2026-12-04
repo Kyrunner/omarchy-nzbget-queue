@@ -1037,7 +1037,7 @@ def test_write_failover_safety():
             assert rogue_hits["n"] == 0, "untrusted TLS server received HTTP request!"
             assert pub_methods == ["pausedownload"], pub_methods
 
-            # 7. Read-only poll.py (idempotent=True) STILL fails over on post-send drop / HTTP 502.
+            # 7. Read-only poll.py STILL fails over on post-send drop / HTTP 502.
             write_cfg("http://127.0.0.1:%d" % lan_port, "https://127.0.0.1:%d" % pub_port)
             for lmode in ("drop", "http502"):
                 if os.path.exists(ep_file):
@@ -1055,6 +1055,420 @@ def test_write_failover_safety():
             close_rogue()
 
 
+def test_poll_consistent_single_endpoint():
+    """status and listgroups must always come from the same endpoint and match its label."""
+    lan_status = dict(IDLE_STATUS, DownloadRate=10 * 1024 * 1024, RemainingSizeMB=50, FreeDiskSpaceMB=1111)
+    lan_groups = [{"NZBID": 1, "NZBName": "LanArchive.001", "FileSizeMB": 100, "RemainingSizeMB": 50, "Status": "DOWNLOADING"}]
+    pub_status_busy = dict(IDLE_STATUS, DownloadRate=2 * 1024 * 1024, RemainingSizeMB=80, FreeDiskSpaceMB=2222)
+    pub_groups_busy = [{"NZBID": 2, "NZBName": "PublicArchive.002", "FileSizeMB": 200, "RemainingSizeMB": 80, "Status": "DOWNLOADING"}]
+    pub_status_idle = dict(IDLE_STATUS, DownloadRate=0, RemainingSizeMB=0, FreeDiskSpaceMB=3333)
+
+    lan_mode = {"list": "drop"}
+    pub_mode = {"status": "busy", "list": "ok"}
+    lan_calls = []
+    pub_calls = []
+
+    def send_json(conn, obj):
+        body = json.dumps(obj).encode()
+        conn.sendall(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+            + str(len(body)).encode()
+            + b"\r\n\r\n"
+            + body
+        )
+
+    def read_method(conn):
+        conn.settimeout(1.0)
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = conn.recv(4096)
+            if not chunk:
+                return None
+            buf += chunk
+        head, rest = buf.split(b"\r\n\r\n", 1)
+        cl = 0
+        for line in head.decode("latin1").split("\r\n")[1:]:
+            if line.lower().startswith("content-length:"):
+                cl = int(line.split(":", 1)[1].strip())
+        while len(rest) < cl:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            rest += chunk
+        return json.loads(rest[:cl] or b"{}").get("method")
+
+    def lan_handler(conn, _stop):
+        try:
+            method = read_method(conn)
+            if method is not None:
+                lan_calls.append(method)
+            if method == "status":
+                send_json(conn, {"result": lan_status})
+            elif method == "listgroups":
+                m = lan_mode["list"]
+                if m == "ok":
+                    send_json(conn, {"result": lan_groups})
+                elif m == "http502":
+                    conn.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                elif m == "null":
+                    send_json(conn, {"result": None})
+                # "drop": close without reply
+        except OSError:
+            pass
+        finally:
+            conn.close()
+
+    with tempfile.TemporaryDirectory() as work:
+        cert, key = _make_cert(work)
+        pub_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        pub_ctx.load_cert_chain(cert, key)
+
+        def pub_handler(conn, _stop):
+            sc = None
+            try:
+                sc = pub_ctx.wrap_socket(conn, server_side=True)
+                method = read_method(sc)
+                if method is not None:
+                    pub_calls.append(method)
+                if method == "status":
+                    st = pub_status_busy if pub_mode["status"] == "busy" else pub_status_idle
+                    send_json(sc, {"result": st})
+                elif method == "listgroups":
+                    m = pub_mode["list"]
+                    if m == "ok":
+                        send_json(sc, {"result": pub_groups_busy})
+                    elif m == "http502":
+                        sc.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                    # "drop": close without reply
+            except OSError:
+                pass
+            finally:
+                if sc is not None:
+                    sc.close()
+                else:
+                    conn.close()
+
+        lan_port, close_lan = _start_raw_tcp_server(lan_handler)
+        pub_port, close_pub = _start_raw_tcp_server(pub_handler)
+        try:
+            cfg_path = os.path.join(work, "config.json")
+            state_root = os.path.join(work, "state")
+            ep_file = os.path.join(state_root, "omarchy-nzbget", "endpoint.json")
+            lan_url = "http://127.0.0.1:%d" % lan_port
+            pub_url = "https://127.0.0.1:%d" % pub_port
+
+            def write_cfg(url, public_url):
+                with open(cfg_path, "w") as f:
+                    json.dump({"url": url, "public_url": public_url, "user": "u", "password": "p"}, f)
+
+            env = dict(os.environ, OMARCHY_NZBGET_CONFIG=cfg_path, XDG_STATE_HOME=state_root, SSL_CERT_FILE=cert)
+
+            def run_poll():
+                p = subprocess.run([os.path.join(PLUGIN, "backend.sh")], env=env, capture_output=True, text=True, timeout=10)
+                return p.returncode, json.loads(p.stdout)
+
+            write_cfg(lan_url, pub_url)
+
+            # 1. LAN answers status (1111 MB free) then fails listgroups (drop / 502):
+            #    LAN status MUST be discarded; both status and listgroups come from public (2222 MB free).
+            for lmode in ("drop", "http502"):
+                if os.path.exists(ep_file):
+                    os.unlink(ep_file)
+                lan_mode["list"] = lmode
+                pub_mode["status"] = "busy"
+                pub_mode["list"] = "ok"
+                lan_calls.clear()
+                pub_calls.clear()
+                rc, d = run_poll()
+                assert rc == 0 and d["ok"] is True, (lmode, d)
+                assert d["endpoint"] == "public", d
+                assert d["endpoint_id"] == nzbget.endpoint_id("public", pub_url), d
+                assert d["free_disk_mb"] == 2222, "mixed LAN status with public queue: %r" % (d,)
+                assert d["rate_bps"] == 2 * 1024 * 1024, d
+                assert [it["name"] for it in d["items"]] == ["PublicArchive.002"], d
+                assert lan_calls == ["status", "listgroups"], lan_calls
+                assert pub_calls == ["status", "listgroups"], pub_calls
+
+            # 2. LAN answers busy status then drops listgroups, while public is idle:
+            #    must return public's idle status (3333 MB free, 0 items) and never call public listgroups.
+            if os.path.exists(ep_file):
+                os.unlink(ep_file)
+            lan_mode["list"] = "drop"
+            pub_mode["status"] = "idle"
+            lan_calls.clear()
+            pub_calls.clear()
+            rc, d = run_poll()
+            assert rc == 0 and d["ok"] is True, d
+            assert d["endpoint"] == "public", d
+            assert d["free_disk_mb"] == 3333, d
+            assert d["items"] == [] and d["count"] == 0, d
+            assert pub_calls == ["status"], pub_calls
+
+            # 3. Reverse direction: sticky public answers busy status then drops listgroups, LAN alive:
+            #    public status MUST be discarded; both status and listgroups come from LAN (1111 MB free).
+            os.makedirs(os.path.dirname(ep_file), mode=0o700, exist_ok=True)
+            with open(ep_file, "w") as f:
+                json.dump({"which": "public", "since": time.time()}, f)
+            pub_mode["status"] = "busy"
+            pub_mode["list"] = "drop"
+            lan_mode["list"] = "ok"
+            lan_calls.clear()
+            pub_calls.clear()
+            rc, d = run_poll()
+            assert rc == 0 and d["ok"] is True, d
+            assert d["endpoint"] == "lan", d
+            assert d["endpoint_id"] == nzbget.endpoint_id("lan", lan_url), d
+            assert d["free_disk_mb"] == 1111, "mixed public status with LAN queue: %r" % (d,)
+            assert [it["name"] for it in d["items"]] == ["LanArchive.001"], d
+            assert pub_calls == ["status", "listgroups"], pub_calls
+            assert lan_calls == ["status", "listgroups"], lan_calls
+
+            # 4. LAN answers busy status, returns invalid listgroups (null) -> fails closed, never falls back.
+            if os.path.exists(ep_file):
+                os.unlink(ep_file)
+            lan_mode["list"] = "null"
+            pub_mode["status"] = "busy"
+            pub_mode["list"] = "ok"
+            lan_calls.clear()
+            pub_calls.clear()
+            rc, d = run_poll()
+            assert rc != 0 and d["ok"] is False and d["error"] == "invalid response", d
+            assert pub_calls == [], "invalid listgroups triggered failover to public: %r" % (pub_calls,)
+
+            # 5. LAN answers busy status then drops listgroups, and public is dead -> fails cleanly
+            #    without persisting "lan" in endpoint.json.
+            if os.path.exists(ep_file):
+                os.unlink(ep_file)
+            lan_mode["list"] = "drop"
+            write_cfg(lan_url, "https://127.0.0.1:1")
+            rc, d = run_poll()
+            assert rc != 0 and d["ok"] is False and d["error"] == "unreachable", d
+            assert not os.path.exists(ep_file), "failed multi-RPC poll wrote endpoint.json!"
+        finally:
+            close_lan()
+            close_pub()
+
+
+def test_pinned_control_endpoint():
+    """Pinned control commands target only the displayed endpoint and never re-select or fail over."""
+    lan_cmds = []
+    pub_cmds = []
+    alt_cmds = []
+    lan_mode = {"kind": "ok"}
+    pub_mode = {"kind": "ok"}
+
+    def read_req(conn):
+        conn.settimeout(1.0)
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = conn.recv(4096)
+            if not chunk:
+                return None
+            buf += chunk
+        head, rest = buf.split(b"\r\n\r\n", 1)
+        cl = 0
+        for line in head.decode("latin1").split("\r\n")[1:]:
+            if line.lower().startswith("content-length:"):
+                cl = int(line.split(":", 1)[1].strip())
+        while len(rest) < cl:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            rest += chunk
+        return json.loads(rest[:cl] or b"{}")
+
+    def reply_for(conn, method, mode_kind):
+        if mode_kind == "drop":
+            return
+        if mode_kind == "http502":
+            conn.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+            return
+        res = IDLE_STATUS if method == "status" else True
+        body = json.dumps({"result": res}).encode()
+        conn.sendall(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+            + str(len(body)).encode()
+            + b"\r\n\r\n"
+            + body
+        )
+
+    def make_plain_handler(log_list, mode_dict):
+        def handler(conn, _stop):
+            try:
+                req = read_req(conn)
+                if req is not None:
+                    method = req.get("method")
+                    log_list.append(method)
+                    reply_for(conn, method, mode_dict["kind"])
+            except OSError:
+                pass
+            finally:
+                conn.close()
+        return handler
+
+    with tempfile.TemporaryDirectory() as work:
+        cert, key = _make_cert(work)
+        rogue_dir = os.path.join(work, "rogue")
+        os.makedirs(rogue_dir)
+        rogue_cert, rogue_key = _make_cert(rogue_dir)
+
+        pub_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        pub_ctx.load_cert_chain(cert, key)
+        rogue_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        rogue_ctx.load_cert_chain(rogue_cert, rogue_key)
+
+        def pub_handler(conn, _stop):
+            sc = None
+            try:
+                sc = pub_ctx.wrap_socket(conn, server_side=True)
+                req = read_req(sc)
+                if req is not None:
+                    method = req.get("method")
+                    pub_cmds.append(method)
+                    reply_for(sc, method, pub_mode["kind"])
+            except OSError:
+                pass
+            finally:
+                if sc is not None:
+                    sc.close()
+                else:
+                    conn.close()
+
+        def rogue_handler(conn, _stop):
+            sc = None
+            try:
+                sc = rogue_ctx.wrap_socket(conn, server_side=True)
+                read_req(sc)
+            except OSError:
+                pass
+            finally:
+                if sc is not None:
+                    sc.close()
+                else:
+                    conn.close()
+
+        lan_port, close_lan = _start_raw_tcp_server(make_plain_handler(lan_cmds, lan_mode))
+        alt_port, close_alt = _start_raw_tcp_server(make_plain_handler(alt_cmds, {"kind": "ok"}))
+        pub_port, close_pub = _start_raw_tcp_server(pub_handler)
+        rogue_port, close_rogue = _start_raw_tcp_server(rogue_handler)
+        try:
+            cfg_path = os.path.join(work, "config.json")
+            state_root = os.path.join(work, "state")
+            ep_file = os.path.join(state_root, "omarchy-nzbget", "endpoint.json")
+            lan_url = "http://127.0.0.1:%d" % lan_port
+            alt_url = "http://127.0.0.1:%d" % alt_port
+            pub_url = "https://127.0.0.1:%d" % pub_port
+            rogue_url = "https://127.0.0.1:%d" % rogue_port
+
+            def write_cfg(url, public_url):
+                with open(cfg_path, "w") as f:
+                    json.dump({"url": url, "public_url": public_url, "user": "u", "password": "p"}, f)
+
+            env = dict(os.environ, OMARCHY_NZBGET_CONFIG=cfg_path, XDG_STATE_HOME=state_root, SSL_CERT_FILE=cert)
+
+            def run_backend(*args):
+                p = subprocess.run([os.path.join(PLUGIN, "backend.sh"), *args], env=env, capture_output=True, text=True, timeout=10)
+                return p.returncode, json.loads(p.stdout)
+
+            # 1. User polls LAN -> gets endpoint="lan" and endpoint_id.
+            write_cfg(lan_url, pub_url)
+            rc, poll_lan = run_backend()
+            assert rc == 0 and poll_lan["ok"] is True
+            assert poll_lan["endpoint"] == "lan"
+            lan_id = poll_lan["endpoint_id"]
+            assert len(lan_id) == 16
+
+            # Now LAN becomes unreachable (or untrusted TLS) while public_url is healthy.
+            # Pinned actions MUST fail closed and NEVER fail over to public_url (not even pre-send!).
+            for dead_lan_url in ("http://127.0.0.1:1", rogue_url):
+                write_cfg(dead_lan_url, pub_url)
+                dead_id = nzbget.endpoint_id("lan", dead_lan_url)
+                for cli_args in (
+                    ("pause", "--endpoint", "lan", "--endpoint-id", dead_id),
+                    ("resume", "--endpoint", "lan", "--endpoint-id", dead_id),
+                    ("limit", "5120", "--endpoint", "lan", "--endpoint-id", dead_id),
+                    ("pause", "--endpoint", "lan"),
+                ):
+                    pub_cmds.clear()
+                    rc, d = run_backend(*cli_args)
+                    assert rc != 0 and d["ok"] is False and d["error"] == "unreachable", (dead_lan_url, cli_args, d)
+                    assert pub_cmds == [], "pinned LAN action failed over to public_url: %r" % (pub_cmds,)
+
+            # 2. User polls public (while LAN was dead) -> gets endpoint="public" and endpoint_id.
+            if os.path.exists(ep_file):
+                os.unlink(ep_file)
+            write_cfg("http://127.0.0.1:1", pub_url)
+            rc, poll_pub = run_backend()
+            assert rc == 0 and poll_pub["ok"] is True and poll_pub["endpoint"] == "public"
+            pub_id = poll_pub["endpoint_id"]
+
+            # Now sticky-public expires (delete endpoint.json) AND LAN comes back online.
+            # Pinned action for "public" MUST still hit public_url and NEVER re-select LAN!
+            if os.path.exists(ep_file):
+                os.unlink(ep_file)
+            write_cfg(lan_url, pub_url)
+            for cli_args, expected_method in (
+                (("pause", "--endpoint", "public", "--endpoint-id", pub_id), "pausedownload"),
+                (("resume", "--endpoint", "public", "--endpoint-id", pub_id), "resumedownload"),
+                (("limit", "1024", "--endpoint", "public", "--endpoint-id", pub_id), "rate"),
+            ):
+                lan_cmds.clear()
+                pub_cmds.clear()
+                rc, d = run_backend(*cli_args)
+                assert rc == 0 and d["ok"] is True and d["endpoint"] == "public", (cli_args, d)
+                assert pub_cmds == [expected_method], pub_cmds
+                assert lan_cmds == [], "pinned public action hit LAN instead: %r" % (lan_cmds,)
+                assert not os.path.exists(ep_file), "pinned control action should not mutate endpoint.json"
+
+            # 3. Config URL swapped between poll and action -> endpoint_id mismatch fails closed!
+            write_cfg(alt_url, pub_url)
+            lan_cmds.clear()
+            alt_cmds.clear()
+            pub_cmds.clear()
+            rc, d = run_backend("pause", "--endpoint", "lan", "--endpoint-id", lan_id)
+            assert rc != 0 and d["ok"] is False and d["error"] == "endpoint changed", d
+            assert lan_cmds == [] and alt_cmds == [] and pub_cmds == []
+
+            # 4. Pinned endpoint missing from config -> fails closed without touching the other endpoint.
+            write_cfg(lan_url, "")
+            lan_cmds.clear()
+            rc, d = run_backend("pause", "--endpoint", "public")
+            assert rc != 0 and d["ok"] is False and d["error"] == "endpoint not configured", d
+            assert lan_cmds == []
+
+            # 5. Pinned post-send drop / HTTP 502 still reports accurate error and never fails over.
+            write_cfg(lan_url, pub_url)
+            for mode_kind, expected_err in (("drop", "response failed"), ("http502", "http 502")):
+                lan_mode["kind"] = mode_kind
+                lan_cmds.clear()
+                pub_cmds.clear()
+                rc, d = run_backend("pause", "--endpoint", "lan", "--endpoint-id", lan_id)
+                assert rc != 0 and d["ok"] is False and d["error"] == expected_err, (mode_kind, d)
+                assert lan_cmds == ["pausedownload"], lan_cmds
+                assert pub_cmds == []
+
+            # 6. Malformed --endpoint / --endpoint-id CLI options are strictly rejected.
+            for bad_args in (
+                ("pause", "--endpoint"),
+                ("pause", "--endpoint", "other"),
+                ("pause", "--endpoint", "lan", "--endpoint", "public"),
+                ("pause", "--endpoint-id", lan_id),
+                ("pause", "--endpoint", "lan", "--endpoint-id"),
+                ("pause", "--endpoint", "lan", "--endpoint-id", "not-hex"),
+                ("pause", "--endpoint", "lan", "--endpoint-id", lan_id, "--endpoint-id", lan_id),
+                ("pause", "--endpoint", "lan", "extra"),
+                ("limit", "1024", "--endpoint", "bogus"),
+                ("limit", "--endpoint", "lan", "1024"),
+            ):
+                rc, d = run_backend(*bad_args)
+                assert rc != 0 and d["ok"] is False, (bad_args, rc, d)
+        finally:
+            close_lan()
+            close_alt()
+            close_pub()
+            close_rogue()
+
+
 if __name__ == "__main__":
     test_slow_trickle_header_and_body_deadlines()
     test_tls_handshake_and_tls_body_deadlines()
@@ -1068,4 +1482,6 @@ if __name__ == "__main__":
     test_null_credentials_config_and_url_validation()
     test_sigterm_emits_timed_out_json()
     test_write_failover_safety()
+    test_poll_consistent_single_endpoint()
+    test_pinned_control_endpoint()
     print("hardening: all assertions passed")
