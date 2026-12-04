@@ -186,6 +186,10 @@ single-pass failover when the state directory is unwritable, JSON-RPC error and
 control result verification, strict CLI/config/URL validation, and clean
 `SIGTERM` timeout reporting.
 
+`bash license.test.sh` verifies that both the project's MIT `LICENSE` and the
+bundled Apache-2.0 license text for `nzbget.svg` (`LICENSES/Apache-2.0.txt`)
+are present and referenced in `README.md`.
+
 Failures are distinct on purpose — `not configured`, `bad config`,
 `auth failed`, `unreachable`, `timed out`, `http <code>`,
 `public_url must be https`, `url must be https unless it is loopback`,
@@ -200,7 +204,10 @@ QML, and why the bar item is built from a Row instead of the usual bar button.
 ## Icons
 
 `nzbget.svg` is from [dashboard-icons](https://github.com/homarr-labs/dashboard-icons)
-(Apache 2.0) — the same source as the author's other Omarchy plugins.
+(Bjorn Lammers, Meier Lukas, Thomas Camlong, and Homarr Labs), redistributed
+under the [Apache License, Version 2.0](LICENSES/Apache-2.0.txt) — the same
+source as the author's other Omarchy plugins. The rest of this plugin is
+licensed under the [MIT License](LICENSE).
 
 ## Preview image
 
