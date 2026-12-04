@@ -166,13 +166,26 @@ The choice is persisted to `~/.local/state/omarchy-nzbget/endpoint.json` because
 `backend.sh` is a fresh process per poll — with no memory, every poll away from
 home would pay the LAN timeout before falling back. After a fallback it sticks to
 the public endpoint for 10 minutes, then re-probes, so walking back in the front
-door restores the LAN path unaided. A sticky choice that has gone stale gets one
-full retry rather than staying wedged.
+door restores the LAN path unaided. Failover runs as a single non-recursive pass
+trying at most one attempt per unique endpoint, with in-process endpoint memory
+so multi-RPC polls (`status` + `listgroups`) stay on the working endpoint and
+report it accurately even if the state directory is unwritable.
 
-`AuthError` and `EndpointRefused` deliberately never trigger failover. Bad
-credentials or a refused URL policy are not transient endpoint problems, and
-failing them over to a public edge either hammers your own defences or hides a
-misconfigured endpoint.
+`AuthError`, `EndpointRefused`, and `RpcError` deliberately never trigger
+failover. Bad credentials, a refused URL policy, or a JSON-RPC error returned by
+NZBGet are not transient endpoint problems, and failing them over to a public
+edge either hammers your own defences or hides a misconfigured endpoint.
+Control commands (`pause`, `resume`, `limit`) require a strict boolean `true`
+result (`false` reports `command rejected`, any other value reports
+`invalid response`), and `listgroups` requires a JSON list.
+
+Every poll and control invocation shares one monotonic wall-clock deadline
+(12.5s) across DNS resolution, TCP connect, TLS handshake, response headers, and
+chunked/streamed response reads, with proxies disabled on both HTTP and HTTPS.
+`backend.sh` wraps `python3 -B` in `timeout --kill-after=2s 15` (with Python
+catching `SIGTERM` to emit clean JSON), and `NzbgetService.qml` enforces 17s
+watchdogs plus `onExited` recovery so a stalled subprocess can never wedge the
+bar or lock control buttons.
 
 Non-loopback `url` endpoints require `https://` with TLS verification so the
 10-minute automatic LAN re-probe cannot leak credentials to another device on a

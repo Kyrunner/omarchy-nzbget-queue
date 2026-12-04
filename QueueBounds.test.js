@@ -153,11 +153,42 @@ assert.deepEqual(
   { ok: false, error: "response too large" }
 )
 
-// QML files must wire QueueBounds.js and bound Repeater model and row line counts.
+// Strict ok === true check and non-string/empty error fallbacks.
+for (const truthy of ["yes", 1, {}, []]) {
+  const p = B.parsePollPayload(JSON.stringify({ ok: truthy }))
+  assert.equal(p.ok, false)
+  assert.equal(p.error, "error")
+  const a = B.parseActionPayload(JSON.stringify({ ok: truthy }))
+  assert.equal(a.ok, false)
+  assert.equal(a.error, "failed")
+}
+assert.deepEqual(
+  B.parsePollPayload(JSON.stringify({ ok: false, error: { nested: 1 } })),
+  { ok: false, error: "error", hasPublic: undefined }
+)
+assert.deepEqual(
+  B.parsePollPayload(JSON.stringify({ ok: false, error: "   \n  " })),
+  { ok: false, error: "error", hasPublic: undefined }
+)
+assert.deepEqual(
+  B.parseActionPayload(JSON.stringify({ ok: false, error: { nested: 1 } })),
+  { ok: false, error: "failed" }
+)
+assert.deepEqual(
+  B.parseActionPayload(JSON.stringify({ ok: false, error: "   " })),
+  { ok: false, error: "failed" }
+)
+
+// QML files must wire QueueBounds.js, watchdogs, decodeURIComponent, and row bounds.
 const svcQml = fs.readFileSync(path.join(__dirname, "NzbgetService.qml"), "utf8")
 assert.ok(svcQml.includes('import "QueueBounds.js" as Bounds'))
 assert.ok(svcQml.includes("Bounds.parsePollPayload("))
 assert.ok(svcQml.includes("Bounds.parseActionPayload("))
+assert.ok(svcQml.includes("decodeURIComponent("))
+assert.ok(svcQml.includes("id: pollWatchdog"))
+assert.ok(svcQml.includes("id: actionWatchdog"))
+assert.ok(svcQml.includes("onExited:"))
+assert.ok(svcQml.includes('error === "timed out"'))
 
 const panelQml = fs.readFileSync(path.join(__dirname, "Panel.qml"), "utf8")
 assert.ok(panelQml.includes('import "QueueBounds.js" as Bounds'))

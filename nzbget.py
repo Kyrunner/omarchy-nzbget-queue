@@ -9,13 +9,17 @@ only be checked by eye on a machine that happens to be downloading something.
 
 import base64
 import http.client
+import io
 import ipaddress
 import json
 import math
 import os
 import re
+import select
 import socket
+import ssl
 import stat
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -34,11 +38,20 @@ ENDPOINT_FILE = os.path.join(STATE_DIR, "endpoint.json")
 # enough that coming home restores the LAN path without intervention.
 PUBLIC_STICKY_SEC = 600
 LAN_TIMEOUT = 2.5
-PUBLIC_TIMEOUT = 10
+PUBLIC_TIMEOUT = 10.0
+POLL_TOTAL_TIMEOUT = 12.5
+CONTROL_TOTAL_TIMEOUT = 12.5
 
 # A reply is read up to this many bytes and no further. `listgroups` for a long
 # queue is tens of KB; anything past this is not NZBGet answering us.
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+_READ_CHUNK_BYTES = 16 * 1024
+MAX_CONFIG_BYTES = 64 * 1024
+MAX_STATE_BYTES = 4096
+
+# In-process memory of the last working endpoint so multi-RPC polls stay on the
+# working address and report it accurately even when endpoint.json is unwritable.
+_LAST_ENDPOINT = None
 
 # Caps on what `build()` formats and forwards to QML. A 4 MiB JSON reply can
 # still pack hundreds of thousands of tiny objects or multi-megabyte strings;
@@ -54,6 +67,7 @@ MAX_ERROR_LEN = 160
 _MAX_NUMERIC = 1e12
 _MAX_ETA_SEC = 999 * 86400
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f\u2028\u2029]+")
+_URL_BAD_CHARS_RE = re.compile(r"[\x00-\x20\x7f]")
 
 
 class AuthError(Exception):
@@ -65,6 +79,10 @@ class AuthError(Exception):
 class EndpointRefused(Exception):
     """The endpoint is not one the credentials may be sent to, or its reply is not
     one we will parse. The message is what the widget shows."""
+
+
+class RpcError(Exception):
+    """NZBGet returned a JSON-RPC error object. Never triggers failover."""
 
 
 # Plain HTTP is permitted only for loopback (127.0.0.0/8, ::1). Private LAN
@@ -79,6 +97,68 @@ _LOOPBACK_NETS = (
 _HTTP_LOOPBACK_MSG = "url must be https unless it is loopback"
 
 
+def is_timeout_error(exc):
+    """True when exc (or a URLError's wrapped reason) is a timeout."""
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return True
+    if isinstance(exc, urllib.error.URLError) and isinstance(
+        exc.reason, (TimeoutError, socket.timeout)
+    ):
+        return True
+    return False
+
+
+def _remaining(deadline):
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        raise TimeoutError("timed out")
+    return rem
+
+
+def _is_literal_ip(host):
+    if not isinstance(host, str):
+        return False
+    try:
+        ipaddress.ip_address(host.split("%", 1)[0])
+        return True
+    except ValueError:
+        return False
+
+
+def _resolve_with_deadline(host, port, deadline):
+    """Resolve host:port bounded by a monotonic deadline.
+
+    Literal IP addresses use AI_NUMERICHOST on the fast path without spawning a
+    thread. Hostnames resolve in a daemon thread joined up to the remaining
+    deadline so a stalled DNS resolver cannot outlive the request budget.
+    """
+    _remaining(deadline)
+    if _is_literal_ip(host):
+        return socket.getaddrinfo(
+            host, port, 0, socket.SOCK_STREAM, 0, socket.AI_NUMERICHOST
+        )
+
+    result = []
+    err = []
+
+    def worker():
+        try:
+            result.append(socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM))
+        except BaseException as exc:
+            err.append(exc)
+
+    t = threading.Thread(target=worker, daemon=True)
+    t.start()
+    t.join(timeout=_remaining(deadline))
+    if t.is_alive():
+        raise TimeoutError("timed out")
+    if err:
+        raise err[0]
+    if not result:
+        raise OSError("name resolution failed")
+    return result[0]
+
+
 def _is_loopback_ip(addr):
     """True when addr is a loopback IP address (127.0.0.0/8 or ::1)."""
     try:
@@ -90,8 +170,121 @@ def _is_loopback_ip(addr):
     return any(ip.version == net.version and ip in net for net in _LOOPBACK_NETS)
 
 
+def _connect_with_deadline(host, port, deadline, source_address=None, require_loopback=False):
+    infos = _resolve_with_deadline(host, port, deadline)
+    if not infos:
+        raise EndpointRefused(_HTTP_LOOPBACK_MSG) if require_loopback else OSError("no address")
+    if require_loopback and not all(_is_loopback_ip(info[4][0]) for info in infos):
+        raise EndpointRefused(_HTTP_LOOPBACK_MSG)
+    last_err = None
+    for af, socktype, proto, _canonname, sockaddr in infos:
+        rem = _remaining(deadline)
+        sock = None
+        try:
+            sock = socket.socket(af, socktype, proto)
+            sock.settimeout(rem)
+            if source_address:
+                sock.bind(source_address)
+            sock.connect(sockaddr)
+            if require_loopback and not _is_loopback_ip(sock.getpeername()[0]):
+                raise EndpointRefused(_HTTP_LOOPBACK_MSG)
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+            return sock
+        except EndpointRefused:
+            if sock is not None:
+                sock.close()
+            raise
+        except TimeoutError:
+            if sock is not None:
+                sock.close()
+            if time.monotonic() >= deadline:
+                raise TimeoutError("timed out")
+            last_err = TimeoutError("timed out")
+        except OSError as e:
+            last_err = e
+            if sock is not None:
+                sock.close()
+            if time.monotonic() >= deadline:
+                raise TimeoutError("timed out")
+    if last_err is not None:
+        raise last_err
+    raise EndpointRefused(_HTTP_LOOPBACK_MSG) if require_loopback else OSError("connect failed")
+
+
+class _DeadlineRawIO(io.RawIOBase):
+    """Raw readable stream enforcing one monotonic deadline across every recv."""
+
+    def __init__(self, sock, deadline):
+        self._sock = sock
+        self._deadline = deadline
+        self._raw = sock.makefile("rb", buffering=0)
+
+    def readable(self):
+        return True
+
+    def fileno(self):
+        return self._raw.fileno()
+
+    def readinto(self, b):
+        self._checkClosed()
+        if isinstance(self._sock, ssl.SSLSocket):
+            self._sock.setblocking(False)
+            try:
+                while True:
+                    rem = _remaining(self._deadline)
+                    try:
+                        return self._sock.recv_into(b)
+                    except (ssl.SSLWantReadError, BlockingIOError):
+                        r, _, _ = select.select([self._sock], [], [], rem)
+                        if not r:
+                            raise TimeoutError("timed out")
+                    except ssl.SSLWantWriteError:
+                        _, w, _ = select.select([], [self._sock], [], rem)
+                        if not w:
+                            raise TimeoutError("timed out")
+            finally:
+                try:
+                    self._sock.settimeout(max(0.001, self._deadline - time.monotonic()))
+                except OSError:
+                    pass
+        rem = _remaining(self._deadline)
+        self._sock.settimeout(rem)
+        return self._raw.readinto(b)
+
+    def close(self):
+        if not self.closed:
+            try:
+                self._raw.close()
+            finally:
+                super().close()
+
+
+class _DeadlineHTTPResponse(http.client.HTTPResponse):
+    """HTTPResponse whose status, headers, chunk framing, and body share one deadline."""
+
+    def __init__(self, sock, deadline, *args, **kwargs):
+        super().__init__(sock, *args, **kwargs)
+        old_fp = self.fp
+        self.fp = io.BufferedReader(_DeadlineRawIO(sock, deadline))
+        old_fp.close()
+
+
+def _bind_deadline(conn, timeout, deadline):
+    if deadline is not None:
+        dl = deadline
+    elif isinstance(timeout, (int, float)):
+        dl = time.monotonic() + float(timeout)
+    else:
+        dl = time.monotonic() + PUBLIC_TIMEOUT
+    conn._deadline = dl
+    conn.response_class = lambda sock, *a, **kw: _DeadlineHTTPResponse(sock, dl, *a, **kw)
+
+
 class _LoopbackHTTPConnection(http.client.HTTPConnection):
-    """Plain HTTP connection restricted to loopback IP addresses.
+    """Plain HTTP connection restricted to loopback IP addresses with a total deadline.
 
     Resolves the host once, requires every returned IP to be loopback,
     connects directly to that verified sockaddr (eliminating DNS-rebinding
@@ -99,61 +292,136 @@ class _LoopbackHTTPConnection(http.client.HTTPConnection):
     credentials are never written to a non-loopback peer.
     """
 
+    def __init__(self, host, port=None, timeout=socket._GLOBAL_DEFAULT_TIMEOUT,
+                 source_address=None, blocksize=8192, *, deadline=None):
+        super().__init__(
+            host, port, timeout=timeout, source_address=source_address,
+            blocksize=blocksize,
+        )
+        _bind_deadline(self, timeout, deadline)
+
     def connect(self):
         if self._tunnel_host:
             raise EndpointRefused("http proxy tunnel is not allowed")
-        infos = socket.getaddrinfo(self.host, self.port, 0, socket.SOCK_STREAM)
-        if not infos or not all(_is_loopback_ip(info[4][0]) for info in infos):
-            raise EndpointRefused(_HTTP_LOOPBACK_MSG)
-        last_err = None
-        for af, socktype, proto, _canonname, sockaddr in infos:
-            sock = None
-            try:
-                sock = socket.socket(af, socktype, proto)
-                if self.timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
-                    sock.settimeout(self.timeout)
-                if self.source_address:
-                    sock.bind(self.source_address)
-                sock.connect(sockaddr)
-                if not _is_loopback_ip(sock.getpeername()[0]):
-                    raise EndpointRefused(_HTTP_LOOPBACK_MSG)
+        self.sock = _connect_with_deadline(
+            self.host,
+            self.port,
+            self._deadline,
+            source_address=self.source_address,
+            require_loopback=True,
+        )
+
+    def send(self, data):
+        if self.sock is None:
+            if self.auto_open:
+                self.connect()
+            else:
+                raise http.client.NotConnected()
+        self.sock.settimeout(_remaining(self._deadline))
+        super().send(data)
+
+
+class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPS connection preserving default TLS verification with a total deadline
+    across DNS resolution, TCP connect, TLS handshake, headers, and body."""
+
+    def __init__(self, host, port=None, *, timeout=socket._GLOBAL_DEFAULT_TIMEOUT,
+                 source_address=None, context=None, blocksize=8192, deadline=None):
+        if context is None:
+            context = ssl.create_default_context()
+        super().__init__(
+            host, port, timeout=timeout, source_address=source_address,
+            context=context, blocksize=blocksize,
+        )
+        _bind_deadline(self, timeout, deadline)
+
+    def connect(self):
+        if self._tunnel_host:
+            raise EndpointRefused("proxy tunnel is not allowed")
+        sock = _connect_with_deadline(
+            self.host,
+            self.port,
+            self._deadline,
+            source_address=self.source_address,
+            require_loopback=False,
+        )
+        ssock = None
+        try:
+            ssock = self._context.wrap_socket(
+                sock,
+                server_hostname=self.host,
+                do_handshake_on_connect=False,
+            )
+            ssock.setblocking(False)
+            while True:
+                rem = _remaining(self._deadline)
                 try:
-                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    ssock.do_handshake()
+                    break
+                except (ssl.SSLWantReadError, BlockingIOError):
+                    r, _, _ = select.select([ssock], [], [], rem)
+                    if not r:
+                        raise TimeoutError("timed out")
+                except ssl.SSLWantWriteError:
+                    _, w, _ = select.select([], [ssock], [], rem)
+                    if not w:
+                        raise TimeoutError("timed out")
+            ssock.settimeout(_remaining(self._deadline))
+            self.sock = ssock
+        except BaseException:
+            if ssock is not None:
+                try:
+                    ssock.close()
                 except OSError:
                     pass
-                self.sock = sock
-                return
-            except EndpointRefused:
-                if sock is not None:
+            else:
+                try:
                     sock.close()
-                raise
-            except OSError as e:
-                last_err = e
-                if sock is not None:
-                    sock.close()
-        if last_err is not None:
-            raise last_err
-        raise EndpointRefused(_HTTP_LOOPBACK_MSG)
+                except OSError:
+                    pass
+            raise
+
+    def send(self, data):
+        if self.sock is None:
+            if self.auto_open:
+                self.connect()
+            else:
+                raise http.client.NotConnected()
+        self.sock.settimeout(_remaining(self._deadline))
+        super().send(data)
 
 
 class _LoopbackHTTPHandler(urllib.request.HTTPHandler):
-    """Enforce the loopback-only boundary on every plain-HTTP connection."""
+    """Enforce the loopback-only boundary and deadline on every plain-HTTP connection."""
 
     def http_open(self, req):
-        if req.has_proxy():
-            raise EndpointRefused("http cannot use a proxy")
-        return self.do_open(_LoopbackHTTPConnection, req)
+        if req.has_proxy() or getattr(req, "_tunnel_host", None):
+            raise EndpointRefused("proxy is not allowed")
+        dl = getattr(req, "_deadline", None)
+        return self.do_open(
+            lambda host, **kw: _LoopbackHTTPConnection(host, deadline=dl, **kw),
+            req,
+        )
 
 
-class _HttpsOnlyProxyHandler(urllib.request.ProxyHandler):
-    """Never send plain-HTTP loopback traffic through an environment HTTP proxy."""
+class _DeadlineHTTPSHandler(urllib.request.HTTPSHandler):
+    """Enforce no-proxy and total monotonic deadline on every HTTPS connection."""
 
-    def __init__(self):
-        proxies = {
-            k: v for k, v in urllib.request.getproxies().items()
-            if k.lower() == "https"
-        }
-        super().__init__(proxies)
+    def __init__(self, debuglevel=0, context=None):
+        urllib.request.AbstractHTTPHandler.__init__(self, debuglevel)
+        self._explicit_context = context
+
+    def https_open(self, req):
+        if req.has_proxy() or getattr(req, "_tunnel_host", None):
+            raise EndpointRefused("proxy is not allowed")
+        dl = getattr(req, "_deadline", None)
+        ctx = self._explicit_context
+        return self.do_open(
+            lambda host, **kw: _DeadlineHTTPSConnection(
+                host, context=ctx, deadline=dl, **kw
+            ),
+            req,
+        )
 
 
 class _NoRedirects(urllib.request.HTTPRedirectHandler):
@@ -166,11 +434,18 @@ class _NoRedirects(urllib.request.HTTPRedirectHandler):
 
 
 _OPENER = urllib.request.build_opener(
-    _HttpsOnlyProxyHandler, _LoopbackHTTPHandler, _NoRedirects
+    urllib.request.ProxyHandler({}),
+    _LoopbackHTTPHandler,
+    _DeadlineHTTPSHandler,
+    _NoRedirects,
 )
 
 
 def _validate_url(which, url):
+    if not isinstance(url, str) or not url or _URL_BAD_CHARS_RE.search(url):
+        raise EndpointRefused(
+            "public_url must be https" if which == "public" else _HTTP_LOOPBACK_MSG
+        )
     parts = urllib.parse.urlsplit(url)
     if parts.scheme not in ("http", "https") or not parts.hostname:
         raise EndpointRefused(
@@ -178,6 +453,16 @@ def _validate_url(which, url):
         )
     if which == "public" and parts.scheme != "https":
         raise EndpointRefused("public_url must be https")
+    if parts.username is not None or parts.password is not None or "@" in parts.netloc:
+        raise EndpointRefused("invalid url")
+    if parts.query or parts.fragment or "?" in url or "#" in url:
+        raise EndpointRefused("invalid url")
+    try:
+        port = parts.port
+    except ValueError:
+        raise EndpointRefused("invalid url")
+    if port is not None and not (1 <= port <= 65535):
+        raise EndpointRefused("invalid url")
     if parts.scheme == "http":
         try:
             ip = ipaddress.ip_address(parts.hostname.split("%", 1)[0])
@@ -188,11 +473,45 @@ def _validate_url(which, url):
 
 
 def load_config():
-    with open(CONFIG) as f:
-        cfg = json.load(f)
-    if not (cfg.get("url") or cfg.get("public_url")):
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    fd = os.open(CONFIG, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("bad config")
+        if st.st_size > MAX_CONFIG_BYTES:
+            raise ValueError("bad config")
+        f = os.fdopen(fd, "rb")
+        fd = None
+    finally:
+        if fd is not None:
+            os.close(fd)
+    with f:
+        raw = f.read(MAX_CONFIG_BYTES + 1)
+    if len(raw) > MAX_CONFIG_BYTES:
         raise ValueError("bad config")
-    return cfg
+    try:
+        cfg = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise ValueError("bad config")
+    if not isinstance(cfg, dict):
+        raise ValueError("bad config")
+
+    out = {}
+    for key in ("url", "public_url", "user", "password"):
+        val = cfg.get(key)
+        if val is None:
+            out[key] = ""
+        elif isinstance(val, str):
+            out[key] = val.strip() if key in ("url", "public_url") else val
+        else:
+            raise ValueError("bad config")
+
+    if not (out["url"] or out["public_url"]):
+        raise ValueError("bad config")
+    return out
 
 
 def _open_dir_at(parent_fd, name, create):
@@ -229,7 +548,7 @@ def _check_ancestor(fd):
             raise PermissionError("a directory above the state directory is writable by others")
 
 
-def _state_dir_fd():
+def _state_dir_fd(create=True):
     """A descriptor for the state directory, or an exception.
 
     The directory is reached by walking its absolute path one component at a
@@ -253,7 +572,7 @@ def _state_dir_fd():
             if name in (".", ".."):
                 raise PermissionError("state path is not normalised")
             last = i == len(parts) - 1
-            nfd = _open_dir_at(fd, name, create=True)
+            nfd = _open_dir_at(fd, name, create=create)
             os.close(fd)
             fd = nfd
             if not last:
@@ -272,14 +591,33 @@ def _state_dir_fd():
 
 def _load_json(path, default):
     dfd = None
+    fd = None
     try:
-        dfd = _state_dir_fd()
-        fd = os.open(os.path.basename(path), os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
-        with os.fdopen(fd) as f:
-            return json.load(f)
+        dfd = _state_dir_fd(create=False)
+        flags = os.O_RDONLY | os.O_NOFOLLOW
+        if hasattr(os, "O_NONBLOCK"):
+            flags |= os.O_NONBLOCK
+        fd = os.open(os.path.basename(path), flags, dir_fd=dfd)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return default
+        if st.st_uid != os.getuid():
+            return default
+        if st.st_size > MAX_STATE_BYTES:
+            return default
+        f = os.fdopen(fd, "rb")
+        fd = None
+        with f:
+            raw = f.read(MAX_STATE_BYTES + 1)
+        if len(raw) > MAX_STATE_BYTES:
+            return default
+        parsed = json.loads(raw.decode("utf-8"))
+        return parsed if isinstance(parsed, dict) else default
     except Exception:
         return default
     finally:
+        if fd is not None:
+            os.close(fd)
         if dfd is not None:
             os.close(dfd)
 
@@ -297,7 +635,7 @@ def _save_json(path, data):
     dfd = None
     tmp = None
     try:
-        dfd = _state_dir_fd()
+        dfd = _state_dir_fd(create=True)
         tmp = ".%s.%s.tmp" % (name, os.urandom(8).hex())
         fd = os.open(
             tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dfd
@@ -320,80 +658,189 @@ def _save_json(path, data):
             os.close(dfd)
 
 
-def _post(which, base, cfg, method, params, timeout):
-    url = base.rstrip("/") + "/jsonrpc"
+def _is_sticky_public(state):
+    if not isinstance(state, dict) or state.get("which") != "public":
+        return False
+    since = state.get("since")
+    if isinstance(since, bool) or not isinstance(since, (int, float)):
+        return False
+    if not math.isfinite(since):
+        return False
+    age = time.time() - since
+    return 0 <= age < PUBLIC_STICKY_SEC
+
+
+def _read_bounded_body(resp, deadline):
+    cl_hdr = resp.headers.get("Content-Length") if resp.headers else None
+    if cl_hdr is not None:
+        try:
+            cl = int(cl_hdr.strip())
+        except ValueError:
+            cl = None
+        if cl is not None and cl > MAX_RESPONSE_BYTES:
+            raise EndpointRefused("response too large")
+    chunks = []
+    total = 0
+    while True:
+        _remaining(deadline)
+        want = min(_READ_CHUNK_BYTES, MAX_RESPONSE_BYTES - total + 1)
+        chunk = resp.read(want)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > MAX_RESPONSE_BYTES:
+            raise EndpointRefused("response too large")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _post(which, base, cfg, method, params, timeout, deadline=None):
+    if not isinstance(base, str):
+        raise EndpointRefused(
+            "public_url must be https" if which == "public" else _HTTP_LOOPBACK_MSG
+        )
     # `public_url` must always be HTTPS. Plain HTTP is allowed only for `url`
     # when the actual connected address is loopback (127.0.0.0/8 or ::1),
     # enforced here for literal IPs and on the socket in _LoopbackHTTPConnection
     # for hostnames, so unattended polling and LAN re-probes never send
     # credentials over plain HTTP to another device on an overlapping network.
+    _validate_url(which, base)
+    url = base.rstrip("/") + "/jsonrpc"
     _validate_url(which, url)
+
+    now = time.monotonic()
+    if deadline is None:
+        req_deadline = now + float(timeout)
+    elif timeout is not None:
+        req_deadline = min(deadline, now + float(timeout))
+    else:
+        req_deadline = deadline
+    rem = _remaining(req_deadline)
+
     body = {"method": method}
     if params is not None:
         body["params"] = params
     headers = {"Content-Type": "application/json"}
-    if cfg.get("user") or cfg.get("password"):
-        cred = "%s:%s" % (cfg.get("user", ""), cfg.get("password", ""))
-        headers["Authorization"] = "Basic " + base64.b64encode(cred.encode()).decode()
-    req = urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers)
+    user = cfg.get("user")
+    password = cfg.get("password")
+    if user is None:
+        user = ""
+    if password is None:
+        password = ""
+    if not isinstance(user, str) or not isinstance(password, str):
+        raise ValueError("bad config")
+    if user or password:
+        cred = "%s:%s" % (user, password)
+        headers["Authorization"] = "Basic " + base64.b64encode(cred.encode("utf-8")).decode("ascii")
+
+    req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=headers)
+    req._deadline = req_deadline
     try:
-        with _OPENER.open(req, timeout=timeout) as r:
+        with _OPENER.open(req, timeout=rem) as r:
             if r.geturl() != url:
                 raise EndpointRefused("redirected")
-            raw = r.read(MAX_RESPONSE_BYTES + 1)
-            if len(raw) > MAX_RESPONSE_BYTES:
-                raise EndpointRefused("response too large")
-            parsed = json.loads(raw)
+            raw = _read_bounded_body(r, req_deadline)
+            try:
+                parsed = json.loads(raw)
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                raise EndpointRefused("invalid response")
             if not isinstance(parsed, dict):
                 raise EndpointRefused("invalid response")
-            return parsed.get("result")
+            err_obj = parsed.get("error")
+            if err_obj is not None:
+                if isinstance(err_obj, dict):
+                    if err_obj.get("code") in (401, 403):
+                        raise AuthError("auth failed")
+                    msg = err_obj.get("message") or err_obj.get("name") or "rpc error"
+                    raise RpcError(_clean_text(str(msg), MAX_ERROR_LEN) or "rpc error")
+                if isinstance(err_obj, str):
+                    raise RpcError(_clean_text(err_obj, MAX_ERROR_LEN) or "rpc error")
+                raise RpcError("rpc error")
+            if "result" not in parsed:
+                raise EndpointRefused("invalid response")
+            return parsed["result"]
     except urllib.error.HTTPError as e:
-        if e.code in (401, 403):
+        code = e.code
+        try:
+            e.close()
+        except Exception:
+            pass
+        if code in (401, 403):
             raise AuthError("auth failed")
         raise
 
 
-def rpc(cfg, method, params=None, timeout=None):
+def rpc(cfg, method, params=None, timeout=None, deadline=None):
     """Call NZBGet, preferring the LAN address and falling back to the public one.
 
-    The endpoint choice is persisted because these scripts run as a fresh process
-    per poll: with no memory, every poll away from home would pay the LAN timeout
-    before falling back.
+    Tries at most one attempt per unique configured endpoint in a single
+    non-recursive pass, bounded by one monotonic deadline. The endpoint choice
+    is cached on disk as an optimisation, never required for termination.
     """
-    lan, public = cfg.get("url"), cfg.get("public_url")
+    global _LAST_ENDPOINT
+    lan = cfg.get("url") or None
+    public = cfg.get("public_url") or None
     state = _load_json(ENDPOINT_FILE, {})
-    on_public = state.get("which") == "public"
-    fresh = (time.time() - float(state.get("since") or 0)) < PUBLIC_STICKY_SEC
+    sticky_public = _is_sticky_public(state)
+    prefer_public = (_LAST_ENDPOINT == "public") or (_LAST_ENDPOINT is None and sticky_public)
 
-    if on_public and fresh and public:
-        order = [("public", public, timeout or PUBLIC_TIMEOUT)]
+    lan_tmo = timeout if timeout is not None else LAN_TIMEOUT
+    pub_tmo = timeout if timeout is not None else PUBLIC_TIMEOUT
+
+    raw_order = []
+    if prefer_public and public:
+        raw_order.append(("public", public, pub_tmo))
+        if lan:
+            raw_order.append(("lan", lan, lan_tmo))
     else:
-        order = ([("lan", lan, timeout or LAN_TIMEOUT)] if lan else []) + \
-                ([("public", public, timeout or PUBLIC_TIMEOUT)] if public else [])
+        if lan:
+            raw_order.append(("lan", lan, lan_tmo))
+        if public:
+            raw_order.append(("public", public, pub_tmo))
+
+    order = []
+    seen = set()
+    for which, base, tmo in raw_order:
+        key = base.rstrip("/") if isinstance(base, str) else base
+        if key in seen:
+            continue
+        seen.add(key)
+        order.append((which, base, tmo))
+
+    if not order:
+        raise RuntimeError("no endpoint configured")
 
     last = None
     for which, base, tmo in order:
+        if deadline is not None:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise last if (last is not None and is_timeout_error(last)) else TimeoutError("timed out")
+            attempt_tmo = min(tmo, rem)
+        else:
+            attempt_tmo = tmo
         try:
-            result = _post(which, base, cfg, method, params, tmo)
-            if which != state.get("which") or which == "public":
+            result = _post(which, base, cfg, method, params, attempt_tmo, deadline=deadline)
+            _LAST_ENDPOINT = which
+            if which != state.get("which") or (which == "public" and not sticky_public):
                 _save_json(ENDPOINT_FILE, {"which": which, "since": time.time()})
             return result
-        except (AuthError, EndpointRefused):
-            raise      # auth or policy refusal; do not fail over to another endpoint
+        except (AuthError, EndpointRefused, RpcError, ValueError):
+            raise  # auth, policy, config, or JSON-RPC error; never fail over
         except Exception as e:
             last = e
 
-    # A sticky public choice can go stale (came home, wifi changed). One retry of
-    # the full order beats staying wedged on an endpoint that is gone.
-    if on_public and fresh and lan:
+    if sticky_public:
         _save_json(ENDPOINT_FILE, {})
-        return rpc(cfg, method, params, timeout)
 
     raise last or RuntimeError("no endpoint configured")
 
 
 def current_endpoint():
-    return _load_json(ENDPOINT_FILE, {}).get("which") or "lan"
+    if _LAST_ENDPOINT in ("lan", "public"):
+        return _LAST_ENDPOINT
+    which = _load_json(ENDPOINT_FILE, {}).get("which")
+    return which if which in ("lan", "public") else "lan"
 
 
 # ---- formatting -------------------------------------------------------------

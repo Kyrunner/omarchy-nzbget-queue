@@ -84,10 +84,10 @@ function parsePollPayload(rawText) {
     return { ok: false, error: "unparseable" }
   }
 
-  var hasPublic = d.has_public !== undefined ? !!d.has_public : undefined
-  if (!d.ok) {
-    var err = d.error ? clipText(String(d.error), MAX_ERROR_LEN) : ""
-    return { ok: false, error: err, hasPublic: hasPublic }
+  var hasPublic = typeof d.has_public === "boolean" ? d.has_public : undefined
+  if (d.ok !== true) {
+    var err = typeof d.error === "string" ? clipText(d.error, MAX_ERROR_LEN) : ""
+    return { ok: false, error: err || "error", hasPublic: hasPublic }
   }
 
   var bounded = sanitizeItems(d.items, MAX_ITEMS)
@@ -124,8 +124,8 @@ function parseActionPayload(rawText) {
   try {
     var d = JSON.parse(trimmed)
     if (d && typeof d === "object" && !Array.isArray(d)) {
-      if (d.ok) return { ok: true, error: "" }
-      var msg = d.error ? clipText(String(d.error), MAX_ERROR_LEN) : "failed"
+      if (d.ok === true) return { ok: true, error: "" }
+      var msg = typeof d.error === "string" ? clipText(d.error, MAX_ERROR_LEN) : ""
       return { ok: false, error: msg || "failed" }
     }
   } catch (e) {}

@@ -8,7 +8,9 @@ Item {
   id: svc
 
   property int refreshIntervalSec: 3
-  readonly property string pluginDir: Qt.resolvedUrl(".").toString().replace("file://", "")
+  readonly property string pluginDir: decodeURIComponent(
+    Qt.resolvedUrl(".").toString().replace(/^file:\/\//, "")
+  ).replace(/\/+$/, "")
 
   // ---- state the widgets read ----
   property bool ok: false
@@ -38,13 +40,25 @@ Item {
   property string busyAction: ""
   property string actionError: ""
 
+  // Guards for watchdog-killed or early-exiting processes so a late
+  // onStreamFinished cannot double-fire readiness.failed() or clobber a newer run.
+  property bool pollTimedOut: false
+  property bool pollHandled: false
+  property int pollSeq: 0
+  property bool actionTimedOut: false
+  property bool actionHandled: false
+  property int actionSeq: 0
+
   readonly property int count: totalCount > 0 ? totalCount : (items ? items.length : 0)
   readonly property bool idle: ok && barText === ""
-  // Unreachable on a LAN-only config: the laptop has left the house and there
-  // is nothing to fall back to. Not a fault anyone can act on from here, which
-  // is why the bar may hide it. With a public address configured the same
-  // error IS a fault -- every address failed -- and stays visible.
-  readonly property bool away: faulted && error === "unreachable" && !hasPublic
+  // Unreachable or timed out on a LAN-only config: the laptop has left the
+  // house and there is nothing to fall back to. Not a fault anyone can act on
+  // from here, which is why the bar may hide it. With a public address
+  // configured the same error IS a fault -- every address failed -- and stays
+  // visible.
+  readonly property bool away: faulted
+                               && (error === "unreachable" || error === "timed out")
+                               && !hasPublic
   readonly property string summary: {
     if (!ok) return error
     if (idle) return "nothing downloading"
@@ -52,12 +66,86 @@ Item {
     return rateText + " · " + count + (count === 1 ? " item" : " items")
   }
 
+  // Watchdogs sit above backend.sh's 15s hard timeout so a wedged child cannot
+  // permanently pin poll.running or busyAction in the shared shell.
+  Timer {
+    id: pollWatchdog
+    interval: 17000
+    repeat: false
+    onTriggered: {
+      if (svc.pollHandled) return
+      pollExitTimer.stop()
+      svc.pollTimedOut = true
+      svc.pollHandled = true
+      poll.running = false
+      svc.ok = false
+      svc.error = "timed out"
+      svc.stale = svc.count > 0
+      readiness.failed()
+    }
+  }
+
+  Timer {
+    id: pollExitTimer
+    property int expectedSeq: 0
+    interval: 50
+    repeat: false
+    onTriggered: {
+      if (svc.pollSeq !== expectedSeq || svc.pollTimedOut || svc.pollHandled) return
+      svc.pollHandled = true
+      svc.ok = false
+      svc.error = "no output"
+      svc.stale = svc.count > 0
+      readiness.failed()
+    }
+  }
+
+  Timer {
+    id: actionWatchdog
+    interval: 17000
+    repeat: false
+    onTriggered: {
+      if (svc.actionHandled) return
+      actionExitTimer.stop()
+      svc.actionTimedOut = true
+      svc.actionHandled = true
+      action.running = false
+      svc.actionError = "timed out"
+      svc.busyAction = ""
+      svc.refresh()
+    }
+  }
+
+  Timer {
+    id: actionExitTimer
+    property int expectedSeq: 0
+    interval: 50
+    repeat: false
+    onTriggered: {
+      if (svc.actionSeq !== expectedSeq || svc.actionTimedOut || svc.actionHandled) return
+      svc.actionHandled = true
+      svc.actionError = "failed"
+      svc.busyAction = ""
+      svc.refresh()
+    }
+  }
+
   Process {
     id: poll
     command: ["bash", svc.pluginDir + "/backend.sh"]
     running: false
+    onExited: function(exitCode, exitStatus) {
+      pollWatchdog.stop()
+      if (svc.pollTimedOut || svc.pollHandled) return
+      pollExitTimer.expectedSeq = svc.pollSeq
+      pollExitTimer.restart()
+    }
     stdout: StdioCollector {
       onStreamFinished: {
+        pollWatchdog.stop()
+        pollExitTimer.stop()
+        if (svc.pollTimedOut || svc.pollHandled) return
+        svc.pollHandled = true
         var parsed = Bounds.parsePollPayload(this.text)
         svc.ok = parsed.ok
         svc.error = parsed.error
@@ -88,8 +176,18 @@ Item {
   Process {
     id: action
     running: false
+    onExited: function(exitCode, exitStatus) {
+      actionWatchdog.stop()
+      if (svc.actionTimedOut || svc.actionHandled) return
+      actionExitTimer.expectedSeq = svc.actionSeq
+      actionExitTimer.restart()
+    }
     stdout: StdioCollector {
       onStreamFinished: {
+        actionWatchdog.stop()
+        actionExitTimer.stop()
+        if (svc.actionTimedOut || svc.actionHandled) return
+        svc.actionHandled = true
         var parsed = Bounds.parseActionPayload(this.text)
         svc.actionError = parsed.ok ? "" : parsed.error
         svc.busyAction = ""
@@ -98,13 +196,26 @@ Item {
     }
   }
 
-  function refresh() { if (!poll.running) poll.running = true }
+  function refresh() {
+    if (poll.running) return
+    pollExitTimer.stop()
+    svc.pollSeq += 1
+    svc.pollTimedOut = false
+    svc.pollHandled = false
+    pollWatchdog.restart()
+    poll.running = true
+  }
 
   function run(args, label) {
     if (action.running || busyAction !== "") return
+    actionExitTimer.stop()
+    svc.actionSeq += 1
+    svc.actionTimedOut = false
+    svc.actionHandled = false
     busyAction = label
     actionError = ""
     action.command = ["bash", pluginDir + "/backend.sh"].concat(args)
+    actionWatchdog.restart()
     action.running = true
   }
 

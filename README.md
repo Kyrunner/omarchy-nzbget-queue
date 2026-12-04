@@ -30,8 +30,8 @@ Create `~/.config/omarchy-nzbget/config.json`:
 
 | Key | Meaning |
 |-----|---------|
-| `url` | LAN (or local) address. Always tried first. Must be `https://` unless the actual connected address is loopback (`127.0.0.0/8` or `::1`, enforced on the socket before any credentials are sent), so unattended polling and automatic LAN re-probes never send credentials over plain HTTP to another device on an overlapping private network. |
-| `public_url` | Optional. Used only when `url` is unreachable, so the widget keeps working away from home. Must always be `https://`. On both endpoints, TLS certificates are verified, redirects are refused, and replies over 4 MiB are dropped. Leave `""` if NZBGet has no public address. |
+| `url` | LAN (or local) address. Always tried first. Must be `https://` unless the actual connected address is loopback (`127.0.0.0/8` or `::1`, enforced on the socket before any credentials are sent), so unattended polling and automatic LAN re-probes never send credentials over plain HTTP to another device on an overlapping private network. Must not include embedded credentials, query strings, or fragments. |
+| `public_url` | Optional. Used only when `url` is unreachable, so the widget keeps working away from home. Must always be `https://`. On both endpoints, TLS certificates are verified, proxies and redirects are refused, every request phase (DNS, connect, TLS handshake, headers, body) shares one monotonic deadline, and replies over 4 MiB are dropped. Leave `""` if NZBGet has no public address. |
 | `user` / `password` | NZBGet's ControlUsername / ControlPassword, sent as HTTP Basic auth. |
 
 ### Away from home
@@ -180,11 +180,17 @@ large or malformed queues are capped to 50 items and bounded single-line fields
 both in `nzbget.py` before formatting and in QML (`QueueBounds.js`,
 `NzbgetService.qml`, `Panel.qml`) before rendering.
 
+`python3 -B hardening.test.py` proves total wall-clock deadlines across slow
+DNS, stalled TLS handshakes, and trickled headers/bodies, non-recursive
+single-pass failover when the state directory is unwritable, JSON-RPC error and
+control result verification, strict CLI/config/URL validation, and clean
+`SIGTERM` timeout reporting.
+
 Failures are distinct on purpose — `not configured`, `bad config`,
-`auth failed`, `unreachable`, `http <code>`, `public_url must be https`,
-`url must be https unless it is loopback`, `response too large`,
-`invalid response` — because a dead downloader and an idle one must never look
-the same.
+`auth failed`, `unreachable`, `timed out`, `http <code>`,
+`public_url must be https`, `url must be https unless it is loopback`,
+`invalid url`, `response too large`, `invalid response`, `command rejected` —
+because a dead downloader and an idle one must never look the same.
 
 ## Design
 

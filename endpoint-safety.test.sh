@@ -93,7 +93,10 @@ class Catch(H):
 class Big(H):
     def do_POST(self):
         self.rfile.read(int(self.headers.get("Content-Length") or 0))
-        reply(self, 200, raw=b'{"result": {}, "pad": "' + b"x" * (5 * 1024 * 1024) + b'"}')
+        try:
+            reply(self, 200, raw=b'{"result": {}, "pad": "' + b"x" * (5 * 1024 * 1024) + b'"}')
+        except OSError:
+            pass
 
 
 class Rogue(H):

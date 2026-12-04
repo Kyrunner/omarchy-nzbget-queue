@@ -134,4 +134,20 @@ const fastElapsed = fastSim.now - fastFrom
 assert.ok(fastElapsed >= 45000 && fastElapsed <= 45000 + 12000,
           "fast cadence drifted off real time: " + fastElapsed)
 
+// Updated overrun bound (25000ms) ensures 17s watchdog-killed polls count as
+// real elapsed failing time rather than being discarded as clock steps.
+assert.equal(R.MAX_POLL_OVERRUN_MS, 25000)
+const wdSim = sim(fast)
+wdSim.fail(17000)
+const wdFrom = wdSim.now
+wdSim.fail(17000)
+assert.equal(wdSim.state.failingMs, 19000)
+assert.equal(wdSim.state.faulted, false)
+wdSim.fail(17000)
+assert.equal(wdSim.state.failingMs, 38000)
+assert.equal(wdSim.state.faulted, false)
+wdSim.fail(17000)
+assert.equal(wdSim.state.faulted, true)
+assert.equal(wdSim.now - wdFrom, 57000)
+
 console.log("Readiness: all assertions passed")
